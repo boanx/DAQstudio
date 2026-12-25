@@ -1,0 +1,131 @@
+name: CI & Portable Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 (Test + Portable Binary)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Sistem derleme bağımlılıklarını kur (yalnızca GUI derleme başlıkları)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxi-dev libxrandr-dev libgl1-mesa-dev pkg-config
+
+      - name: Rust toolchain kur (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo önbelleği
+        uses: Swatinem/rust-cache@v2
+
+      - name: Tüm workspace testlerini çalıştır
+        run: cargo test --workspace --locked
+
+      - name: Release ikili dosyasını derle
+        run: cargo build --release --locked --bin DAQstudio
+
+      - name: Uçtan uca öz-test (--self-test)
+        run: ./target/release/DAQstudio --self-test
+
+      - name: Sıfır harici sürücü/runtime bağımlılık denetimi (ldd)
+        run: |
+          ldd ./target/release/DAQstudio
+          if ldd ./target/release/DAQstudio | grep -E "nidaqmx|snap7|zstd|python|jvm|dotnet|webkit"; then
+            echo "HATA: İstenmeyen harici dinamik kütüphane tespit edildi!"
+            exit 1
+          fi
+
+      - name: Paketle ve SHA-256 özeti üret
+        run: |
+          mkdir -p dist
+          cp target/release/DAQstudio dist/DAQstudio-linux-x86_64
+          cd dist && sha256sum DAQstudio-linux-x86_64 > DAQstudio-linux-x86_64.sha256
+
+      - name: Linux artifact yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: DAQstudio-linux-x86_64
+          path: dist/
+
+  windows-portable-exe:
+    name: Windows x86_64 Portable EXE (+crt-static)
+    runs-on: windows-latest
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain kur (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cargo önbelleği
+        uses: Swatinem/rust-cache@v2
+
+      - name: Tüm workspace testlerini çalıştır
+        run: cargo test --workspace --locked
+
+      - name: Taşınabilir tek EXE derle (+crt-static)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin DAQstudio
+
+      - name: Uçtan uca öz-test (--self-test)
+        shell: pwsh
+        run: |
+          .\target\x86_64-pc-windows-msvc\release\DAQstudio.exe --self-test
+
+      - name: Paketle ve SHA-256 özeti üret
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\DAQstudio.exe dist\DAQstudio.exe
+          $hash = (Get-FileHash -Algorithm SHA256 dist\DAQstudio.exe).Hash.ToLower()
+          "$hash  DAQstudio.exe" | Out-File -Encoding ascii dist\DAQstudio.exe.sha256
+          Get-Content dist\DAQstudio.exe.sha256
+
+      - name: Windows artifact yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: DAQstudio-windows-x86_64
+          path: dist/
+
+  github-release:
+    name: GitHub Release Yayımla
+    needs: [linux-x86_64, windows-portable-exe]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tüm derleme artifactlarını indir
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: İçeriği doğrula
+        run: ls -lh release-assets
+
+      - name: Sürümü yayımla
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/DAQstudio.exe
+            release-assets/DAQstudio.exe.sha256
+            release-assets/DAQstudio-linux-x86_64
+            release-assets/DAQstudio-linux-x86_64.sha256

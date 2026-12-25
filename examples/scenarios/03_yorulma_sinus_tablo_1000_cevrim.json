@@ -1,0 +1,151 @@
+{
+  "name": "Yorulma Testi: PCHIP Tablo + 1000 Çevrim Harmonik Sinüs",
+  "description": "İlk adımda PCHIP monoton kübik tablo eğrisi ile ön yükleme yapılır; ardından 1000 çevrimlik sinüzoidal kuvvet yorulma yüklemesi ve sonunda güvenli boşaltma uygulanır.",
+  "domain_badge": "ForceTime",
+  "loop_mode": {
+    "FiniteLoops": {
+      "count": 1000
+    }
+  },
+  "loop_hz": 500.0,
+  "stages": [
+    {
+      "name": "Adım 1: PCHIP Tablo ile Ön Yükleme",
+      "actions": [
+        [
+          0,
+          {
+            "SCurveTo": {
+              "target": 12.0,
+              "max_vel": 30.0,
+              "max_acc": 100.0,
+              "max_jerk": 500.0
+            }
+          }
+        ],
+        [
+          1,
+          {
+            "ConstantTarget": 20.0
+          }
+        ],
+        [
+          2,
+          {
+            "FollowCurve": {
+              "curve": {
+                "Table": {
+                  "points": [
+                    [0.0, 0.0],
+                    [0.5, 4.0],
+                    [1.0, 9.5],
+                    [1.5, 13.5],
+                    [2.0, 15.0]
+                  ],
+                  "interp": "MonotoneCubicPchip",
+                  "repeat": "OnceHoldLast"
+                }
+              },
+              "indep": "StageTime"
+            }
+          }
+        ]
+      ],
+      "combine": "AllAnd",
+      "conditions": [
+        {
+          "ControllerTargetReached": {
+            "controller_id": 2,
+            "target": 15.0,
+            "tolerance": 1.0,
+            "dwell_ms": 100.0
+          }
+        },
+        {
+          "StageDuration": {
+            "seconds": 2.1
+          }
+        }
+      ],
+      "timeout_s": 8.0,
+      "nominal_duration_s": 2.1
+    },
+    {
+      "name": "Adım 2: Harmonik Yorulma Yükü (15 ± 10 kN, 2 Hz)",
+      "actions": [
+        [0, "HoldCurrent"],
+        [1, "HoldCurrent"],
+        [
+          2,
+          {
+            "FollowCurve": {
+              "curve": {
+                "Waveform": {
+                  "Sine": {
+                    "offset": 15.0,
+                    "amplitude": 10.0,
+                    "freq_hz": 2.0,
+                    "phase_deg": 0.0
+                  }
+                }
+              },
+              "indep": "StageTime"
+            }
+          }
+        ]
+      ],
+      "combine": "AllAnd",
+      "conditions": [
+        {
+          "StageDuration": {
+            "seconds": 1.0
+          }
+        }
+      ],
+      "timeout_s": 5.0,
+      "nominal_duration_s": 1.0
+    },
+    {
+      "name": "Adım 3: Dinlenme / Boşaltma",
+      "actions": [
+        [
+          0,
+          "HoldCurrent"
+        ],
+        [
+          1,
+          {
+            "ConstantTarget": 10.0
+          }
+        ],
+        [
+          2,
+          {
+            "RampTo": {
+              "target": 0.0,
+              "duration_s": 0.4
+            }
+          }
+        ]
+      ],
+      "combine": "AllAnd",
+      "conditions": [
+        {
+          "SensorCondition": {
+            "channel_id": 1,
+            "op": "LessOrEqual",
+            "target": 1.5,
+            "dwell_ms": 50.0
+          }
+        },
+        {
+          "StageDuration": {
+            "seconds": 0.5
+          }
+        }
+      ],
+      "timeout_s": 5.0,
+      "nominal_duration_s": 0.5
+    }
+  ]
+}

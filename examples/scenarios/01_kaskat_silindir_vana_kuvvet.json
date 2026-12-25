@@ -1,0 +1,159 @@
+{
+  "name": "Kaskat 3-Aktüatör: Silindir A → (Vana B + Silindir C)",
+  "description": "Silindir A 7-segment S-Curve ile 40 mm konumuna ulaştığında (80 ms dwell), konumunu korurken eşzamanlı olarak Vana B 35 L/min debiye ve Silindir C 18 kN kuvvete rampalanır; ardından kontrollü boşaltma ile 0 mm'ye dönülür (5 loop).",
+  "domain_badge": "PositionTime",
+  "loop_mode": {
+    "FiniteLoops": {
+      "count": 5
+    }
+  },
+  "loop_hz": 20.0,
+  "stages": [
+    {
+      "name": "Adım 1: Silindir A → 40 mm (S-Curve)",
+      "actions": [
+        [
+          0,
+          {
+            "SCurveTo": {
+              "target": 40.0,
+              "max_vel": 50.0,
+              "max_acc": 150.0,
+              "max_jerk": 800.0
+            }
+          }
+        ],
+        [
+          1,
+          {
+            "ConstantTarget": 0.0
+          }
+        ],
+        [
+          2,
+          {
+            "ConstantTarget": 0.0
+          }
+        ]
+      ],
+      "combine": "AllAnd",
+      "conditions": [
+        {
+          "ControllerTargetReached": {
+            "controller_id": 0,
+            "target": 40.0,
+            "tolerance": 1.0,
+            "dwell_ms": 80.0
+          }
+        }
+      ],
+      "timeout_s": 10.0,
+      "nominal_duration_s": 1.6
+    },
+    {
+      "name": "Adım 2: Eşzamanlı Vana B (35 L/min) & Silindir C (18 kN)",
+      "actions": [
+        [0, "HoldCurrent"],
+        [
+          1,
+          {
+            "RampTo": {
+              "target": 35.0,
+              "duration_s": 0.5
+            }
+          }
+        ],
+        [
+          2,
+          {
+            "RampTo": {
+              "target": 18.0,
+              "duration_s": 0.5
+            }
+          }
+        ]
+      ],
+      "combine": "AllAnd",
+      "conditions": [
+        {
+          "ControllerTargetReached": {
+            "controller_id": 1,
+            "target": 35.0,
+            "tolerance": 1.8,
+            "dwell_ms": 120.0
+          }
+        },
+        {
+          "ControllerTargetReached": {
+            "controller_id": 2,
+            "target": 18.0,
+            "tolerance": 1.2,
+            "dwell_ms": 120.0
+          }
+        },
+        {
+          "StageDuration": {
+            "seconds": 2.0
+          }
+        }
+      ],
+      "timeout_s": 12.0,
+      "nominal_duration_s": 2.2
+    },
+    {
+      "name": "Adım 3: Boşaltma ve Başlangıca Dönüş",
+      "actions": [
+        [
+          1,
+          {
+            "RampTo": {
+              "target": 0.0,
+              "duration_s": 0.4
+            }
+          }
+        ],
+        [
+          2,
+          {
+            "RampTo": {
+              "target": 0.0,
+              "duration_s": 0.4
+            }
+          }
+        ],
+        [
+          0,
+          {
+            "SCurveTo": {
+              "target": 0.0,
+              "max_vel": 45.0,
+              "max_acc": 120.0,
+              "max_jerk": 600.0
+            }
+          }
+        ]
+      ],
+      "combine": "AllAnd",
+      "conditions": [
+        {
+          "ControllerTargetReached": {
+            "controller_id": 0,
+            "target": 0.0,
+            "tolerance": 1.2,
+            "dwell_ms": 100.0
+          }
+        },
+        {
+          "ControllerTargetReached": {
+            "controller_id": 2,
+            "target": 0.0,
+            "tolerance": 1.2,
+            "dwell_ms": 100.0
+          }
+        }
+      ],
+      "timeout_s": 12.0,
+      "nominal_duration_s": 1.8
+    }
+  ]
+}

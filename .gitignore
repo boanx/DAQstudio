@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+
+# Portable runtime directories (generated next to DAQstudio.exe)
+/config/
+/scenarios/
+/logs/
+
+# Recorded measurement / WAL files
+*.parquet
+*.arrow
+*.wal
+*.tmp
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/

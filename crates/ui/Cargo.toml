@@ -1,0 +1,23 @@
+[package]
+name = "ui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[dependencies]
+core-engine.workspace = true
+node-graph.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+rtrb.workspace = true
+crossbeam-channel.workspace = true
+argon2.workspace = true
+egui.workspace = true
+eframe.workspace = true
+egui_plot.workspace = true
+egui-snarl.workspace = true

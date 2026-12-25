@@ -1,0 +1,17 @@
+[package]
+name = "drivers"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[dependencies]
+core-engine.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+rtrb.workspace = true
+crossbeam-channel.workspace = true
+libloading.workspace = true
+ads.workspace = true

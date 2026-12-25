@@ -1,0 +1,147 @@
+{
+  "name": "Konum-Kuvvet Histerezis & Yay Karakterizasyonu",
+  "description": "Silindir A 0–30 mm arası sinüs konum profili izlerken, Silindir C kuvvet hedefi doğrudan gerçek konum kanalının (Ch0) matematiksel formül fonksiyonu olarak (F = clamp(0.45 * konum + 0.006 * konum^2, 0, 35)) sürülür.",
+  "domain_badge": "PositionForce",
+  "loop_mode": {
+    "FiniteLoops": {
+      "count": 3
+    }
+  },
+  "loop_hz": 100.0,
+  "stages": [
+    {
+      "name": "Adım 1: Sıfır Noktasına Oturma (Pre-load)",
+      "actions": [
+        [
+          0,
+          {
+            "SCurveTo": {
+              "target": 0.0,
+              "max_vel": 25.0,
+              "max_acc": 80.0,
+              "max_jerk": 400.0
+            }
+          }
+        ],
+        [
+          1,
+          {
+            "ConstantTarget": 12.0
+          }
+        ],
+        [
+          2,
+          {
+            "RampTo": {
+              "target": 1.0,
+              "duration_s": 0.5
+            }
+          }
+        ]
+      ],
+      "combine": "AllAnd",
+      "conditions": [
+        {
+          "ControllerTargetReached": {
+            "controller_id": 0,
+            "target": 0.0,
+            "tolerance": 0.8,
+            "dwell_ms": 150.0
+          }
+        },
+        {
+          "StageDuration": {
+            "seconds": 0.8
+          }
+        }
+      ],
+      "timeout_s": 10.0,
+      "nominal_duration_s": 1.0
+    },
+    {
+      "name": "Adım 2: F = f(Konum) Yükleme / Boşaltma Histerezisi",
+      "actions": [
+        [
+          0,
+          {
+            "FollowCurve": {
+              "curve": {
+                "Formula": "15 + 15 * sin(2 * pi * 0.25 * t - pi / 2)"
+              },
+              "indep": "StageTime"
+            }
+          }
+        ],
+        [
+          1,
+          "HoldCurrent"
+        ],
+        [
+          2,
+          {
+            "FollowCurve": {
+              "curve": {
+                "Formula": "clamp(0.45 * konum + 0.006 * konum * konum, 0, 35)"
+              },
+              "indep": {
+                "ChannelValue": 0
+              }
+            }
+          }
+        ]
+      ],
+      "combine": "AllAnd",
+      "conditions": [
+        {
+          "StageDuration": {
+            "seconds": 4.0
+          }
+        }
+      ],
+      "timeout_s": 10.0,
+      "nominal_duration_s": 4.0
+    },
+    {
+      "name": "Adım 3: Kontrollü Boşaltma",
+      "actions": [
+        [
+          0,
+          {
+            "RampTo": {
+              "target": 0.0,
+              "duration_s": 0.8
+            }
+          }
+        ],
+        [
+          1,
+          {
+            "RampTo": {
+              "target": 0.0,
+              "duration_s": 0.5
+            }
+          }
+        ],
+        [
+          2,
+          {
+            "RampTo": {
+              "target": 0.0,
+              "duration_s": 0.8
+            }
+          }
+        ]
+      ],
+      "combine": "AllAnd",
+      "conditions": [
+        {
+          "StageDuration": {
+            "seconds": 1.0
+          }
+        }
+      ],
+      "timeout_s": 8.0,
+      "nominal_duration_s": 1.0
+    }
+  ]
+}

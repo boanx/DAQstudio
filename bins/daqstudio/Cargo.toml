@@ -1,0 +1,22 @@
+[package]
+name = "daqstudio-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "DAQstudio"
+path = "src/main.rs"
+
+[dependencies]
+core-engine.workspace = true
+drivers.workspace = true
+data-logger.workspace = true
+ui.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rtrb.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "data-logger"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[dependencies]
+core-engine.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+rtrb.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-ipc.workspace = true
+parquet.workspace = true
