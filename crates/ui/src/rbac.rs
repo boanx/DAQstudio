@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn default_admin_pin_1234_verifies_via_argon2() {
-        let dir = PathBuf::from("/tmp/daqstudio_rbac_test");
+        let dir = std::env::temp_dir().join("daqstudio_rbac_test");
         let _ = fs::remove_dir_all(&dir);
         let mut mgr = SecurityManager::load_or_create(&dir);
         assert_eq!(mgr.role, UserRole::Operator);

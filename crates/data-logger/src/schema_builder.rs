@@ -70,7 +70,7 @@ pub fn build_daq_schema(
     }
 
     let mut meta = HashMap::new();
-    meta.insert("daqstudio.version".to_string(), "0.1.0".to_string());
+    meta.insert("daqstudio.version".to_string(), "0.1.1".to_string());
     meta.insert("daqstudio.scenario".to_string(), scenario_name.to_string());
     meta.insert("daqstudio.loop_hz".to_string(), format!("{loop_hz:.3}"));
     if !scenario_json.is_empty() {

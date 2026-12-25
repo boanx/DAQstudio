@@ -301,7 +301,7 @@ mod tests {
 
     #[test]
     fn high_rate_100k_frames_zero_drop_zstd_parquet_roundtrip() {
-        let out_dir = PathBuf::from("/tmp/daqstudio_pq_100k_test");
+        let out_dir = std::env::temp_dir().join("daqstudio_pq_100k_test");
         let _ = fs::remove_dir_all(&out_dir);
 
         let (mut tx, rx) = rtrb::RingBuffer::<LogFrame>::new(131_072);

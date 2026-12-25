@@ -7,7 +7,7 @@
 [![CI & Portable Release](https://github.com/boanx/DAQstudio/actions/workflows/ci-release.yml/badge.svg)](https://github.com/boanx/DAQstudio/actions/workflows/ci-release.yml)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-Edition_2024-orange?logo=rust)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Release v0.1.0](https://img.shields.io/badge/Release-v0.1.0-0ea5e9)](https://github.com/boanx/DAQstudio/releases/latest)
+[![Release v0.1.1](https://img.shields.io/badge/Release-v0.1.1-0ea5e9)](https://github.com/boanx/DAQstudio/releases/latest)
 
 **NI (cDAQ, mioDAQ)**, **Delta Motion RMC (RMC75/150/200)**, **Siemens S7 PLC** ve **Beckhoff TwinCAT PLC/I/O** donanımlarını tek bir arayüzde birleştiren; **`0.5 Hz – 25 kHz`** (varsayılan **`20.0 Hz`**) yüksek frekanslı veri toplama (DAQ) ve kapalı çevrim kaskat kontrol yapabilen, **sıfır kurulumlu (tek taşınabilir `.exe`)** saf Rust masaüstü test otomasyon yazılımı.
 

@@ -316,10 +316,24 @@ impl MockDmcpServer {
             while !stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Windows Winsock2 accepts inherit nonblocking=true from the listener.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         while !stop.load(Ordering::Acquire) {
                             let mut len_buf = [0u8; 2];
-                            if stream.read_exact(&mut len_buf).is_err() {
+                            match stream.read(&mut len_buf[0..1]) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e)
+                                    if e.kind() == io::ErrorKind::WouldBlock
+                                        || e.kind() == io::ErrorKind::TimedOut =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            if stream.read_exact(&mut len_buf[1..2]).is_err() {
                                 break;
                             }
                             let body_len = u16::from_le_bytes(len_buf) as usize;

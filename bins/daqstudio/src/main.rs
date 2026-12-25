@@ -37,7 +37,7 @@ fn ensure_portable_dirs(root: &PathBuf) -> (PathBuf, PathBuf, PathBuf) {
 /// Başsız (headless) uçtan uca öz-test: `--self-test` bayrağıyla tüm kritik gereksinimleri doğrular.
 fn run_self_test() -> Result<(), String> {
     println!("=== DAQstudio Uçtan Uca Öz-Test Başlatıldı ===");
-    let tmp = PathBuf::from("/tmp/daqstudio_selftest");
+    let tmp = std::env::temp_dir().join("daqstudio_selftest");
     let _ = std::fs::remove_dir_all(&tmp);
     let (cfg_dir, _sc_dir, logs_dir) = ensure_portable_dirs(&tmp);
 

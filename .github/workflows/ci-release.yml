@@ -88,7 +88,16 @@ jobs:
       - name: Uçtan uca öz-test (--self-test)
         shell: pwsh
         run: |
-          .\target\x86_64-pc-windows-msvc\release\DAQstudio.exe --self-test
+          $p = Start-Process -FilePath ".\target\x86_64-pc-windows-msvc\release\DAQstudio.exe" `
+            -ArgumentList "--self-test" -Wait -PassThru `
+            -RedirectStandardOutput "selftest_stdout.txt" `
+            -RedirectStandardError "selftest_stderr.txt"
+          if (Test-Path "selftest_stdout.txt") { Get-Content "selftest_stdout.txt" }
+          if (Test-Path "selftest_stderr.txt") { Get-Content "selftest_stderr.txt" }
+          if ($p.ExitCode -ne 0) {
+            Write-Error "DAQstudio.exe --self-test failed with exit code $($p.ExitCode)"
+            exit $p.ExitCode
+          }
 
       - name: Paketle ve SHA-256 özeti üret
         shell: pwsh

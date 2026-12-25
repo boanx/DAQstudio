@@ -274,10 +274,24 @@ impl MockS7Server {
             while !stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Windows Winsock2 accepts inherit nonblocking=true from the listener.
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_nodelay(true);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         while !stop.load(Ordering::Acquire) {
                             let mut hdr = [0u8; 4];
-                            if stream.read_exact(&mut hdr).is_err() {
+                            match stream.read(&mut hdr[0..1]) {
+                                Ok(0) => break,
+                                Ok(_) => {}
+                                Err(e)
+                                    if e.kind() == io::ErrorKind::WouldBlock
+                                        || e.kind() == io::ErrorKind::TimedOut =>
+                                {
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                            if stream.read_exact(&mut hdr[1..4]).is_err() {
                                 break;
                             }
                             let len = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;

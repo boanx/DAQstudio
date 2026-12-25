@@ -2,6 +2,13 @@
 
 Bu dosya, **DAQstudio** projesindeki tüm önemli sürüm değişikliklerini [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) ve [Semantic Versioning](https://semver.org/lang/tr/) ilkelerine göre belgeler.
 
+## [0.1.1] — 2026-12-25
+
+### Düzeltilenler
+- **Windows Winsock2 TCP Loopback Testleri (`dmcp.rs`, `s7_iso.rs`):** Windows'ta `accept()` çağrısının dinleyici soketten `nonblocking = true` (`FIONBIO`) bayrağını miras alması nedeniyle `MockDmcpServer` ve `MockS7Server` istemcilerinin `UnexpectedEof` almasına yol açan hata giderildi; kabul edilen soketlerde açıkça `set_nonblocking(false)` + `set_nodelay(true)` ayarlanıp ilk bayt okuma sırasında boşta kalma kaynaklı `WouldBlock` / `TimedOut` hatalarında bağlantı korunuyor.
+- **Taşınabilir Geçici Dizin (`std::env::temp_dir()`):** `--self-test` (`bins/daqstudio/src/main.rs`), `Argon2id` RBAC testi (`crates/ui/src/rbac.rs`) ve `100k` Parquet stres testi (`crates/data-logger/src/parquet_sink.rs`) sabit `/tmp/...` yerine çapraz platform `std::env::temp_dir()` kullanacak şekilde güncellendi.
+- **Windows CI `--self-test` Güvenilirliği (`.github/workflows/ci-release.yml`):** `#![windows_subsystem = "windows"]` ikili dosyası PowerShell altında `Start-Process -Wait -PassThru` ile stdout/stderr yönlendirmeli ve açık çıkış kodu kontrollü çalıştırılıyor.
+
 ## [0.1.0] — 2026-12-25
 
 İlk kararlı sürüm: sıfır kurulumlu, tek taşınabilir çalıştırılabilir dosya (`DAQstudio.exe` / `DAQstudio`) mimarisinde 6 crate'ten oluşan modüler Rust çalışma alanı.
