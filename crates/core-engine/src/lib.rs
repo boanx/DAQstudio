@@ -20,11 +20,14 @@ pub use calibration::{
 };
 pub use cascade::{
     ActionIndepVar, CascadeExecutor, CascadeScenario, CascadeStage, CascadeStepResult, CompareOp,
-    ControllerConfig, LogicCombine, ScenarioLoopMode, StageAction, TransitionCondition,
-    MAX_CONTROLLERS, MAX_STAGE_CONDITIONS,
+    ControllerConfig, ElseBranchMode, LogicCombine, ScenarioLoopMode, StageAction, StageJumpTarget,
+    TransitionCondition, MAX_CONTROLLERS, MAX_STAGE_CONDITIONS,
 };
 pub use clock::ClockSync;
-pub use control::{AxisTuningParams, BiquadFilter, ControlOutput, FirstOrderLpf, PidFfController};
+pub use control::{
+    AxisTuningParams, BiquadFilter, ControlOutput, FirstOrderLpf, PidFfController,
+    TuningCurvePreset, TuningMoveKind,
+};
 pub use hal::{
     ChannelDescriptor, DeviceConfig, DriverCapabilityReport, DriverError, DriverState,
     HardwareDriver, IoWorkerHandle, VendorKind,
@@ -36,9 +39,11 @@ pub use ipc::{
 };
 pub use profiles::{
     eval_scurve_7seg, AxisScenarioConfig, CompiledFormula, CurveSource, DualAxisScenario,
-    FormulaVars, IndepVar, PositionForceSubMode, ProfilePoint, ScenarioDomainMode,
-    TableInterpMode, TableProfile, TableRepeatMode, WaveformKind,
+    FormulaVars, IndepVar, PositionForceSubMode, ProfilePoint, ScenarioAxisConfig,
+    ScenarioDomainMode, TableInterpMode, TableProfile, TableRepeatMode, WaveformKind,
 };
-pub use quantities::{ElectricalInputKind, ElectricalPreset, MeasurementUnit, PhysicalQuantity};
+pub use quantities::{
+    ElectricalInputKind, ElectricalPreset, MeasurementUnit, PhysicalQuantity, UnitSystem,
+};
 pub use rt_loop::{RtEngineHandle, RtLoopRunner, SharedRtStats};
 pub use safety::{ControllerSafetyLimits, FirstOutTripRecord, SafetyPolicy, SafetyTripReason};

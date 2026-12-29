@@ -170,7 +170,7 @@ pub fn eval_scurve_7seg(
             v_max = a_max * t_j;
         } else {
             t_j = a_max / j;
-            let disc = (t_j * t_j * a_max * a_max + 4.0 * a_max * half_d).max(0.0);
+            let disc = (t_j * t_j * a_max * a_max + 8.0 * a_max * half_d).max(0.0);
             t_a = ((-3.0 * t_j * a_max + disc.sqrt()) / (2.0 * a_max)).max(0.0);
             v_max = a_max * (t_a + t_j);
         }
@@ -250,6 +250,18 @@ mod tests {
         assert!((p.value - 50.0).abs() < 1e-4, "got {}", p.value);
         assert!(p.vel.abs() < 1e-4);
         assert!(p.acc.abs() < 1e-4);
+
+        // Kısa hareket (cruise yok, t_a > 0): 0 -> 25 tam hedefe ulaşmalı
+        let ps = eval_scurve_7seg(0.0, 25.0, 80.0, 250.0, 1200.0, false, 10.0);
+        assert!((ps.value - 25.0).abs() < 1e-6, "short move got {}", ps.value);
+        assert!(ps.vel.abs() < 1e-6);
+        assert!(ps.acc.abs() < 1e-6);
+
+        // Çok kısa hareket (t_a = 0, saf S-eğrisi): 0 -> 10 tam hedefe ulaşmalı
+        let pj = eval_scurve_7seg(0.0, 10.0, 80.0, 250.0, 1200.0, false, 10.0);
+        assert!((pj.value - 10.0).abs() < 1e-6, "tiny move got {}", pj.value);
+        assert!(pj.vel.abs() < 1e-6);
+        assert!(pj.acc.abs() < 1e-6);
     }
 
     #[test]

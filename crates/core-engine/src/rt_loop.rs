@@ -1,7 +1,7 @@
 use crate::calibration::{ChannelCalibration, SensorFault};
 use crate::cascade::{CascadeExecutor, CascadeScenario, ControllerConfig, MAX_CONTROLLERS};
 use crate::clock::ClockSync;
-use crate::control::PidFfController;
+use crate::control::{PidFfController, TuningCurvePreset, TuningMoveKind};
 use crate::ipc::{
     EngineCommand, EngineStepContext, LogFrame, PlantStepBackend, ProcessImage, RtPlanHook,
     RtStatsSnapshot, TelemetryPoint, UI_CHANNEL_COUNT,
@@ -14,6 +14,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+enum ActiveTuningMode {
+    Goto {
+        controller_id: usize,
+        start_val: f64,
+        target: f64,
+        move_kind: TuningMoveKind,
+        start_instant: Instant,
+    },
+    Curve {
+        controller_id: usize,
+        preset: Box<TuningCurvePreset>,
+        start_instant: Instant,
+    },
+}
 
 /// Paylaşımlı RT telemetri istatistik bloğu (UI her karede bloklanmadan okur).
 pub struct SharedRtStats {
@@ -219,7 +234,7 @@ impl RtLoopRunner {
                 let mut running = false;
                 let mut completed_cleanly = false;
                 let mut logging_enabled = false;
-                let mut tuning_step_override: Option<(usize, f64)> = None;
+                let mut active_tuning: Option<ActiveTuningMode> = None;
 
                 let mut clock = ClockSync::start_now();
                 let mut test_start_instant = Instant::now();
@@ -250,6 +265,7 @@ impl RtLoopRunner {
                                 if !pi_rt.is_estopped() {
                                     running = true;
                                     completed_cleanly = false;
+                                    active_tuning = None;
                                     first_out_trip.clear();
                                     stats_rt.store_trip(first_out_trip);
                                     clock = ClockSync::start_now();
@@ -274,14 +290,14 @@ impl RtLoopRunner {
                             }
                             Ok(EngineCommand::StopTest) => {
                                 running = false;
-                                tuning_step_override = None;
+                                active_tuning = None;
                                 ao_volts = [0.0; 3];
                                 apply_safe_outputs(&controllers, &mut last_ctrl_outputs);
                             }
                             Ok(EngineCommand::TriggerEStop) => {
                                 pi_rt.trigger_estop();
                                 running = false;
-                                tuning_step_override = None;
+                                active_tuning = None;
                                 ao_volts = [0.0; 3];
                                 if !first_out_trip.tripped {
                                     first_out_trip = FirstOutTripRecord {
@@ -366,16 +382,93 @@ impl RtLoopRunner {
                                 controller_id,
                                 target,
                             }) => {
-                                tuning_step_override = Some((controller_id, target));
+                                let start_val = controllers
+                                    .iter()
+                                    .find(|c| c.id == controller_id)
+                                    .and_then(|c| eng_buf.get(c.feedback_channel).copied())
+                                    .unwrap_or(0.0);
+                                active_tuning = Some(ActiveTuningMode::Goto {
+                                    controller_id,
+                                    start_val,
+                                    target,
+                                    move_kind: TuningMoveKind::InstantStep,
+                                    start_instant: Instant::now(),
+                                });
                                 if !running && !pi_rt.is_estopped() {
                                     running = true;
                                     completed_cleanly = false;
+                                    first_out_trip.clear();
+                                    stats_rt.store_trip(first_out_trip);
                                     clock = ClockSync::start_now();
                                     test_start_instant = Instant::now();
+                                    last_run_elapsed_s = 0.0;
+                                    if controller_id < MAX_CONTROLLERS {
+                                        pids[controller_id].reset();
+                                    }
+                                    next_deadline = Instant::now();
                                 }
                             }
-                            Ok(EngineCommand::ClearTuningStep) => {
-                                tuning_step_override = None;
+                            Ok(EngineCommand::StartTuningGoto {
+                                controller_id,
+                                target,
+                                move_kind,
+                            }) => {
+                                let start_val = controllers
+                                    .iter()
+                                    .find(|c| c.id == controller_id)
+                                    .and_then(|c| eng_buf.get(c.feedback_channel).copied())
+                                    .unwrap_or(0.0);
+                                active_tuning = Some(ActiveTuningMode::Goto {
+                                    controller_id,
+                                    start_val,
+                                    target,
+                                    move_kind,
+                                    start_instant: Instant::now(),
+                                });
+                                if !running && !pi_rt.is_estopped() {
+                                    running = true;
+                                    completed_cleanly = false;
+                                    first_out_trip.clear();
+                                    stats_rt.store_trip(first_out_trip);
+                                    clock = ClockSync::start_now();
+                                    test_start_instant = Instant::now();
+                                    last_run_elapsed_s = 0.0;
+                                    if controller_id < MAX_CONTROLLERS {
+                                        pids[controller_id].reset();
+                                    }
+                                    next_deadline = Instant::now();
+                                }
+                            }
+                            Ok(EngineCommand::StartTuningCurve {
+                                controller_id,
+                                mut preset,
+                            }) => {
+                                let _ = preset.rebuild_cache();
+                                active_tuning = Some(ActiveTuningMode::Curve {
+                                    controller_id,
+                                    preset,
+                                    start_instant: Instant::now(),
+                                });
+                                if !running && !pi_rt.is_estopped() {
+                                    running = true;
+                                    completed_cleanly = false;
+                                    first_out_trip.clear();
+                                    stats_rt.store_trip(first_out_trip);
+                                    clock = ClockSync::start_now();
+                                    test_start_instant = Instant::now();
+                                    last_run_elapsed_s = 0.0;
+                                    if controller_id < MAX_CONTROLLERS {
+                                        pids[controller_id].reset();
+                                    }
+                                    next_deadline = Instant::now();
+                                }
+                            }
+                            Ok(EngineCommand::ClearTuningStep)
+                            | Ok(EngineCommand::StopTuningOverride) => {
+                                active_tuning = None;
+                                running = false;
+                                ao_volts = [0.0; 3];
+                                apply_safe_outputs(&controllers, &mut last_ctrl_outputs);
                             }
                             Ok(EngineCommand::SetLoggingEnabled(en)) => {
                                 logging_enabled = en;
@@ -483,8 +576,58 @@ impl RtLoopRunner {
                     }
 
                     if running && !estopped {
-                        let step_res =
-                            executor.step(&scenario, &controllers, &eng_buf, elapsed_s, dt_real);
+                        let step_res = if let Some(ref mode) = active_tuning {
+                            let mut targets = [ProfilePoint::default(); MAX_CONTROLLERS];
+                            let mut active_mask = [false; MAX_CONTROLLERS];
+                            let mut safe_idle_mask = [true; MAX_CONTROLLERS];
+                            match mode {
+                                ActiveTuningMode::Goto {
+                                    controller_id,
+                                    start_val,
+                                    target,
+                                    move_kind,
+                                    start_instant,
+                                } => {
+                                    let t = start_instant.elapsed().as_secs_f64();
+                                    if *controller_id < MAX_CONTROLLERS {
+                                        targets[*controller_id] = TuningCurvePreset::eval_goto(
+                                            *start_val, *target, *move_kind, t,
+                                        );
+                                        active_mask[*controller_id] = true;
+                                        safe_idle_mask[*controller_id] = false;
+                                    }
+                                }
+                                ActiveTuningMode::Curve {
+                                    controller_id,
+                                    preset,
+                                    start_instant,
+                                } => {
+                                    let t = start_instant.elapsed().as_secs_f64();
+                                    if *controller_id < MAX_CONTROLLERS {
+                                        targets[*controller_id] = preset.eval(t);
+                                        active_mask[*controller_id] = true;
+                                        safe_idle_mask[*controller_id] = false;
+                                    }
+                                }
+                            }
+                            crate::cascade::CascadeStepResult {
+                                targets,
+                                active_mask,
+                                safe_idle_mask,
+                                active_stage_idx: 0,
+                                total_stages: 1,
+                                completed_loops: 0,
+                                target_loops: 0,
+                                completion_pct: 0.0,
+                                eta_remaining_s: 0.0,
+                                finished: false,
+                                stage_timed_out: false,
+                                timeout_limit_s: 0.0,
+                                stage_changed: false,
+                            }
+                        } else {
+                            executor.step(&scenario, &controllers, &eng_buf, elapsed_s, dt_real)
+                        };
                         active_stage_idx = step_res.active_stage_idx;
                         total_stages = step_res.total_stages;
                         completed_loops = step_res.completed_loops;
@@ -626,15 +769,7 @@ impl RtLoopRunner {
                                             .get(c.feedback_channel)
                                             .copied()
                                             .unwrap_or(0.0);
-                                        let mut tgt = step_res.targets[c.id];
-                                        if let Some((step_id, step_val)) = tuning_step_override {
-                                            if step_id == c.id {
-                                                tgt = ProfilePoint {
-                                                    value: step_val,
-                                                    ..Default::default()
-                                                };
-                                            }
-                                        }
+                                        let tgt = step_res.targets[c.id];
 
                                         let (out_val, err_val) = if step_res.safe_idle_mask[c.id] {
                                             (c.safety.safe_output, 0.0)
@@ -1008,5 +1143,163 @@ mod tests {
         assert_eq!(snap.last_trip.reason, SafetyTripReason::SensorOverMax);
         assert_eq!(snap.last_trip.source_index, 0);
         handle.shutdown();
+    }
+
+    struct FirstOrderServoPlant {
+        pos: f64,
+    }
+
+    impl PlantStepBackend for FirstOrderServoPlant {
+        fn reset(&mut self) {
+            self.pos = 0.0;
+        }
+
+        fn step_plant(
+            &mut self,
+            ao_volts: &[f64; 3],
+            dt_s: f64,
+            estopped: bool,
+            calibrations: &[ChannelCalibration],
+            raw_out: &mut [f64; UI_CHANNEL_COUNT],
+            eng_out: &mut [f64; UI_CHANNEL_COUNT],
+            faults_out: &mut [SensorFault; UI_CHANNEL_COUNT],
+        ) {
+            if !estopped {
+                self.pos += ao_volts[0] * 12.0 * dt_s;
+            }
+            for i in 0..8 {
+                let phys = match i {
+                    0 => self.pos,
+                    3 => 120.0,
+                    4 => 30.0,
+                    6 => 24.0,
+                    7 => 111.0,
+                    _ => 0.0,
+                };
+                if let Some(cal) = calibrations.get(i) {
+                    let raw = cal.apply_eng_to_raw(phys);
+                    let (eng, f) = cal.apply_raw_to_eng(raw);
+                    raw_out[i] = raw;
+                    eng_out[i] = eng;
+                    faults_out[i] = f;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tuning_goto_scurve_and_saved_curve_converge_safely() {
+        let pi = Arc::new(ProcessImage::new());
+        let (log_tx, _log_rx) = rtrb::RingBuffer::new(1024);
+        let (tel_tx, mut tel_rx) = rtrb::RingBuffer::new(2048);
+        let mut handle = RtLoopRunner::spawn(
+            100.0,
+            CascadeScenario::preset_cascade_a_then_bc(),
+            ControllerConfig::default_three_controllers(),
+            ChannelCalibration::default_channel_set(),
+            pi,
+            Some(Box::new(FirstOrderServoPlant { pos: 0.0 })),
+            log_tx,
+            tel_tx,
+        );
+
+        handle.send(EngineCommand::StartTuningGoto {
+            controller_id: 0,
+            target: 25.0,
+            move_kind: TuningMoveKind::SCurve {
+                max_vel: 80.0,
+                max_acc: 300.0,
+                max_jerk: 1200.0,
+            },
+        });
+        thread::sleep(Duration::from_millis(900));
+        let mut last = TelemetryPoint::default();
+        while let Ok(pt) = tel_rx.pop() {
+            last = pt;
+        }
+        assert!(last.running && !last.estopped);
+        assert!(
+            (last.ctrl_actuals[0] - 25.0).abs() < 3.0,
+            "S-Curve Komuta Git 25 mm'ye yaklaşmalıydı, mevcut={}",
+            last.ctrl_actuals[0]
+        );
+
+        let preset = TuningCurvePreset::default_presets().into_iter().nth(2).unwrap();
+        handle.send(EngineCommand::StartTuningCurve {
+            controller_id: 0,
+            preset: Box::new(preset),
+        });
+        thread::sleep(Duration::from_millis(400));
+        while let Ok(pt) = tel_rx.pop() {
+            last = pt;
+        }
+        assert!(last.running && !last.estopped);
+        assert!(last.ctrl_targets[0].is_finite() && last.ctrl_targets[0] > 0.0);
+
+        handle.send(EngineCommand::StopTuningOverride);
+        thread::sleep(Duration::from_millis(60));
+        assert!(!handle.stats.snapshot().running);
+        handle.shutdown();
+    }
+
+    #[test]
+    fn two_independent_scenarios_run_concurrently_and_isolate_estop() {
+        let mut sc1 = CascadeScenario::preset_force_time_formula();
+        sc1.loop_mode = ScenarioLoopMode::InfiniteLoop;
+        let mut sc2 = CascadeScenario::preset_position_time_scurve();
+        sc2.loop_mode = ScenarioLoopMode::SingleRun;
+        sc2.stages = vec![{
+            let mut st = crate::cascade::CascadeStage::new("Hızlı Tek Adım");
+            st.actions = vec![(0, crate::cascade::StageAction::ConstantTarget(5.0))];
+            st.conditions = vec![crate::cascade::TransitionCondition::StageDuration {
+                seconds: 0.25,
+            }];
+            st.nominal_duration_s = 0.25;
+            st
+        }];
+
+        let (lt1, _lr1) = rtrb::RingBuffer::new(1024);
+        let (tt1, _tr1) = rtrb::RingBuffer::new(1024);
+        let mut r1 = RtLoopRunner::spawn(
+            100.0,
+            sc1,
+            ControllerConfig::default_three_controllers(),
+            ChannelCalibration::default_channel_set(),
+            Arc::new(ProcessImage::new()),
+            Some(Box::new(FirstOrderServoPlant { pos: 0.0 })),
+            lt1,
+            tt1,
+        );
+
+        let (lt2, _lr2) = rtrb::RingBuffer::new(1024);
+        let (tt2, _tr2) = rtrb::RingBuffer::new(1024);
+        let mut r2 = RtLoopRunner::spawn(
+            50.0,
+            sc2,
+            ControllerConfig::default_three_controllers(),
+            ChannelCalibration::default_channel_set(),
+            Arc::new(ProcessImage::new()),
+            Some(Box::new(FirstOrderServoPlant { pos: 0.0 })),
+            lt2,
+            tt2,
+        );
+
+        r1.send(EngineCommand::StartTest);
+        r2.send(EngineCommand::StartTest);
+        thread::sleep(Duration::from_millis(80));
+        r1.trigger_estop();
+        thread::sleep(Duration::from_millis(450));
+
+        let s1 = r1.stats.snapshot();
+        let s2 = r2.stats.snapshot();
+        assert!(s1.estopped && !s1.running, "Runner 1 E-Stop olmalıydı");
+        assert!(
+            !s2.estopped && s2.completed_cleanly && (s2.completion_pct - 100.0).abs() < 1e-6,
+            "Runner 2 izole biçimde %100 tamamlanmalıydı: {:?}",
+            s2
+        );
+
+        r1.shutdown();
+        r2.shutdown();
     }
 }

@@ -79,18 +79,33 @@ impl HardwareDriver for BeckhoffAdsDriver {
                     if let Some(client) = &client_opt {
                         let mut ok_any = false;
                         let (ts, _) = clock.now_sample();
-                        for (i, cal) in config.channel_mappings.iter().enumerate() {
-                            if !cal.is_output {
+                        if config.channel_mappings.is_empty() {
+                            for i in 0..4usize {
                                 if let Ok(v) = client.read_f32(0x4020, (i * 4) as u32) {
                                     ok_any = true;
-                                    let (eng, fault) = cal.apply_raw_to_eng(v as f64);
                                     process_image.write_input(
-                                        cal.channel_id,
+                                        config.channel_offset + i,
                                         v as f64,
-                                        eng,
+                                        v as f64,
                                         ts,
-                                        fault,
+                                        SensorFault::None,
                                     );
+                                }
+                            }
+                        } else {
+                            for (i, cal) in config.channel_mappings.iter().enumerate() {
+                                if !cal.is_output {
+                                    if let Ok(v) = client.read_f32(0x4020, (i * 4) as u32) {
+                                        ok_any = true;
+                                        let (eng, fault) = cal.apply_raw_to_eng(v as f64);
+                                        process_image.write_input(
+                                            cal.channel_id,
+                                            v as f64,
+                                            eng,
+                                            ts,
+                                            fault,
+                                        );
+                                    }
                                 }
                             }
                         }

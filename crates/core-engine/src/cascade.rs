@@ -1,9 +1,10 @@
 use crate::control::AxisTuningParams;
 use crate::profiles::{
     eval_scurve_7seg, CompiledFormula, CurveSource, FormulaVars, IndepVar, ProfilePoint,
-    ScenarioDomainMode, TableInterpMode, TableProfile, TableRepeatMode, WaveformKind,
+    ScenarioAxisConfig, ScenarioDomainMode, TableInterpMode, TableProfile, TableRepeatMode,
+    WaveformKind,
 };
-use crate::quantities::{MeasurementUnit, PhysicalQuantity};
+use crate::quantities::{MeasurementUnit, PhysicalQuantity, UnitSystem};
 use crate::safety::ControllerSafetyLimits;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,9 @@ pub struct ControllerConfig {
     pub id: usize,
     pub name: String,
     pub enabled: bool,
+    /// Bağlı donanım cihazı indeksi (`DeviceConfig::device_index`).
+    #[serde(default)]
+    pub device_index: usize,
     pub quantity: PhysicalQuantity,
     pub unit: MeasurementUnit,
     pub feedback_channel: usize,
@@ -37,6 +41,7 @@ impl ControllerConfig {
                 id: 0,
                 name: "Silindir A (Konum)".into(),
                 enabled: true,
+                device_index: 0,
                 quantity: PhysicalQuantity::Position,
                 unit: MeasurementUnit::Mm,
                 feedback_channel: 0,
@@ -62,6 +67,7 @@ impl ControllerConfig {
                 id: 1,
                 name: "Vana B (Akış)".into(),
                 enabled: true,
+                device_index: 0,
                 quantity: PhysicalQuantity::Flow,
                 unit: MeasurementUnit::LPerMin,
                 feedback_channel: 2,
@@ -91,6 +97,7 @@ impl ControllerConfig {
                 id: 2,
                 name: "Silindir C (Kuvvet)".into(),
                 enabled: true,
+                device_index: 0,
                 quantity: PhysicalQuantity::Force,
                 unit: MeasurementUnit::KiloNewton,
                 feedback_channel: 1,
@@ -229,7 +236,54 @@ impl LogicCombine {
     }
 }
 
-/// Bir kaskat adımı: paralel kontrolcü eylemleri ve geçiş koşulları.
+/// Kaskat koşul değerlendirmesi sonucu atlanacak hedef.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StageJumpTarget {
+    #[default]
+    NextStage,
+    StageIndex(usize),
+    FinishLoop,
+    StopTest,
+    SafetyTrip,
+}
+
+impl StageJumpTarget {
+    pub fn display_name(&self) -> String {
+        match self {
+            StageJumpTarget::NextStage => "Sonraki Adım".into(),
+            StageJumpTarget::StageIndex(i) => format!("Adım #{}", i + 1),
+            StageJumpTarget::FinishLoop => "Loop'u Tamamla".into(),
+            StageJumpTarget::StopTest => "Testi Durdur".into(),
+            StageJumpTarget::SafetyTrip => "Emniyet Duruşu".into(),
+        }
+    }
+}
+
+/// Koşul sağlanmadığında ("Değilse / ELSE") nasıl davranılacağını belirler.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum ElseBranchMode {
+    #[default]
+    Disabled,
+    /// Koşulu hemen değerlendir: sağlanıyorsa `on_true`, sağlanmıyorsa `on_false` hedefine atla.
+    ImmediateCheck,
+    /// `check_after_s` süresine kadar koşul sağlanırsa `on_true`; süre dolduğunda sağlanmadıysa `on_false` hedefine atla.
+    AfterDuration { check_after_s: f64 },
+    /// `timeout_s` dolduğunda koşul sağlanmadıysa emniyet duruşu yerine `on_false` hedefine atla.
+    OnTimeout,
+}
+
+impl ElseBranchMode {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ElseBranchMode::Disabled => "Kapalı (Klasik)",
+            ElseBranchMode::ImmediateCheck => "Anlık Kontrol (IF / ELSE)",
+            ElseBranchMode::AfterDuration { .. } => "Süre Dolunca (s)",
+            ElseBranchMode::OnTimeout => "Zaman Aşımında (Timeout)",
+        }
+    }
+}
+
+/// Bir kaskat adımı: paralel kontrolcü eylemleri ve koşullu geçiş / dallanma kuralları.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CascadeStage {
     pub name: String,
@@ -241,6 +295,15 @@ pub struct CascadeStage {
     pub timeout_s: Option<f64>,
     /// `% Tamamlanma` çubuğu için tahmini adım süresi (saniye).
     pub nominal_duration_s: f64,
+    /// Koşul sağlandığında ("EĞER doğruysa") gidilecek hedef.
+    #[serde(default)]
+    pub on_true: StageJumpTarget,
+    /// Koşul sağlanmadığında ("DEĞİLSE") gidilecek hedef.
+    #[serde(default)]
+    pub on_false: StageJumpTarget,
+    /// "DEĞİLSE" dalının değerlendirme modu.
+    #[serde(default)]
+    pub else_mode: ElseBranchMode,
     /// Formül önbellekleri (RT'de sıfır heap tahsisatı).
     #[serde(skip)]
     compiled_formulas: Vec<Option<CompiledFormula>>,
@@ -255,6 +318,30 @@ impl CascadeStage {
             conditions: Vec::new(),
             timeout_s: Some(15.0),
             nominal_duration_s: 2.0,
+            on_true: StageJumpTarget::NextStage,
+            on_false: StageJumpTarget::NextStage,
+            else_mode: ElseBranchMode::Disabled,
+            compiled_formulas: Vec::new(),
+        }
+    }
+
+    /// "Eğer böyle olursa şu adıma, olmazsa bu adıma git" hazır koşullu dallanma adımı.
+    pub fn new_conditional_branch(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            actions: vec![(0, StageAction::HoldCurrent)],
+            combine: LogicCombine::AllAnd,
+            conditions: vec![TransitionCondition::SensorCondition {
+                channel_id: 1,
+                op: CompareOp::GreaterOrEqual,
+                target: 15.0,
+                dwell_ms: 50.0,
+            }],
+            timeout_s: Some(10.0),
+            nominal_duration_s: 1.0,
+            on_true: StageJumpTarget::NextStage,
+            on_false: StageJumpTarget::StageIndex(0),
+            else_mode: ElseBranchMode::AfterDuration { check_after_s: 1.0 },
             compiled_formulas: Vec::new(),
         }
     }
@@ -326,6 +413,8 @@ pub struct CascadeScenario {
     pub name: String,
     pub description: String,
     pub domain_badge: ScenarioDomainMode,
+    #[serde(default)]
+    pub axis_config: ScenarioAxisConfig,
     pub loop_mode: ScenarioLoopMode,
     pub loop_hz: f64,
     pub stages: Vec<CascadeStage>,
@@ -445,6 +534,7 @@ impl CascadeScenario {
             name: "Kaskat: Silindir A -> Vana B Akış & Silindir C Kuvvet".into(),
             description: "A silindiri 40 mm konumuna ulaştığında aynı anda B vanası 32 L/min akışa ve C silindiri 18.5 kN kuvvete ayarlanır.".into(),
             domain_badge: ScenarioDomainMode::PositionForce,
+            axis_config: ScenarioAxisConfig::from_domain_mode(ScenarioDomainMode::PositionForce, UnitSystem::Metric),
             loop_mode: ScenarioLoopMode::FiniteLoops { count: 5 },
             loop_hz: crate::DEFAULT_LOOP_HZ,
             stages: vec![s1, s2, s3],
@@ -498,6 +588,7 @@ impl CascadeScenario {
             name: "Konum-Zaman (S-Curve Çevrim - 10 Loop)".into(),
             description: "Silindir A üzerinde jerk-sınırlı 7-segment S-Curve konum-zaman yorulma testi.".into(),
             domain_badge: ScenarioDomainMode::PositionTime,
+            axis_config: ScenarioAxisConfig::from_domain_mode(ScenarioDomainMode::PositionTime, UnitSystem::Metric),
             loop_mode: ScenarioLoopMode::FiniteLoops { count: 10 },
             loop_hz: crate::DEFAULT_LOOP_HZ,
             stages: vec![s1, s2],
@@ -528,6 +619,7 @@ impl CascadeScenario {
             name: "Kuvvet-Zaman (Matematiksel Formül - 5 Loop)".into(),
             description: "Silindir C üzerinde saf Rust matematiksel eğri formülüyle harmonik kuvvet testi.".into(),
             domain_badge: ScenarioDomainMode::ForceTime,
+            axis_config: ScenarioAxisConfig::from_domain_mode(ScenarioDomainMode::ForceTime, UnitSystem::Metric),
             loop_mode: ScenarioLoopMode::FiniteLoops { count: 5 },
             loop_hz: crate::DEFAULT_LOOP_HZ,
             stages: vec![s1],
@@ -580,6 +672,7 @@ impl CascadeScenario {
             name: "Konum-Kuvvet (Tablo F = f(x) - 3 Loop)".into(),
             description: "Silindir A konum taraması yaparken Silindir C kuvvet hedefi PCHIP tablo eğrisinden okunur.".into(),
             domain_badge: ScenarioDomainMode::PositionForce,
+            axis_config: ScenarioAxisConfig::from_domain_mode(ScenarioDomainMode::PositionForce, UnitSystem::Metric),
             loop_mode: ScenarioLoopMode::FiniteLoops { count: 3 },
             loop_hz: crate::DEFAULT_LOOP_HZ,
             stages: vec![s1],
@@ -921,24 +1014,26 @@ impl CascadeExecutor {
         };
 
         if should_advance {
-            if self.active_stage + 1 < total_stages {
-                self.active_stage += 1;
-                self.entered_current_stage = false;
-            } else {
-                // Loop tamamlandı!
-                self.completed_loops += 1;
-                if self.ema_loop_duration_s <= 1e-6 {
-                    self.ema_loop_duration_s = self.loop_elapsed_s.max(0.05);
-                } else {
-                    self.ema_loop_duration_s =
-                        0.75 * self.ema_loop_duration_s + 0.25 * self.loop_elapsed_s.max(0.05);
+            self.apply_jump_target(stage.on_true, total_stages, target_loops, &mut stage_timed_out);
+        } else {
+            let trigger_else = match stage.else_mode {
+                ElseBranchMode::Disabled => false,
+                ElseBranchMode::ImmediateCheck => true,
+                ElseBranchMode::AfterDuration { check_after_s } => {
+                    self.stage_elapsed_s >= check_after_s.max(0.0)
                 }
-                self.loop_elapsed_s = 0.0;
-                self.active_stage = 0;
-                self.entered_current_stage = false;
-                if target_loops > 0 && self.completed_loops >= target_loops {
-                    self.finished = true;
+                ElseBranchMode::OnTimeout => stage_timed_out,
+            };
+            if trigger_else {
+                if stage.on_false != StageJumpTarget::SafetyTrip {
+                    stage_timed_out = false;
                 }
+                self.apply_jump_target(
+                    stage.on_false,
+                    total_stages,
+                    target_loops,
+                    &mut stage_timed_out,
+                );
             }
         }
 
@@ -989,6 +1084,54 @@ impl CascadeExecutor {
             stage_changed,
         }
     }
+
+    fn apply_jump_target(
+        &mut self,
+        target: StageJumpTarget,
+        total_stages: usize,
+        target_loops: u64,
+        stage_timed_out: &mut bool,
+    ) {
+        match target {
+            StageJumpTarget::NextStage => {
+                if self.active_stage + 1 < total_stages {
+                    self.active_stage += 1;
+                    self.entered_current_stage = false;
+                } else {
+                    self.complete_loop(target_loops);
+                }
+            }
+            StageJumpTarget::StageIndex(idx) => {
+                self.active_stage = idx.min(total_stages.saturating_sub(1));
+                self.entered_current_stage = false;
+            }
+            StageJumpTarget::FinishLoop => {
+                self.complete_loop(target_loops);
+            }
+            StageJumpTarget::StopTest => {
+                self.finished = true;
+            }
+            StageJumpTarget::SafetyTrip => {
+                *stage_timed_out = true;
+            }
+        }
+    }
+
+    fn complete_loop(&mut self, target_loops: u64) {
+        self.completed_loops += 1;
+        if self.ema_loop_duration_s <= 1e-6 {
+            self.ema_loop_duration_s = self.loop_elapsed_s.max(0.05);
+        } else {
+            self.ema_loop_duration_s =
+                0.75 * self.ema_loop_duration_s + 0.25 * self.loop_elapsed_s.max(0.05);
+        }
+        self.loop_elapsed_s = 0.0;
+        self.active_stage = 0;
+        self.entered_current_stage = false;
+        if target_loops > 0 && self.completed_loops >= target_loops {
+            self.finished = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1026,5 +1169,132 @@ mod tests {
         }
         assert!(reached_stage2, "Silindir A 40 mm'ye varınca Adım 2 başlamalıydı");
         assert!(saw_simultaneous_bc, "Adım 2'de Vana B ve Silindir C aynı anda çalışmalıydı");
+    }
+
+    #[test]
+    fn cascade_conditional_branch_immediate_true_and_false_jumps() {
+        let mut branch = CascadeStage::new_conditional_branch("Karar");
+        branch.conditions = vec![TransitionCondition::SensorCondition {
+            channel_id: 1,
+            op: CompareOp::GreaterOrEqual,
+            target: 20.0,
+            dwell_ms: 0.0,
+        }];
+        branch.else_mode = ElseBranchMode::ImmediateCheck;
+        branch.on_true = StageJumpTarget::StageIndex(2);
+        branch.on_false = StageJumpTarget::StageIndex(3);
+
+        let sc = CascadeScenario {
+            name: "Branch Immediate".into(),
+            description: String::new(),
+            domain_badge: ScenarioDomainMode::ForceTime,
+            axis_config: ScenarioAxisConfig::default(),
+            loop_mode: ScenarioLoopMode::SingleRun,
+            loop_hz: 20.0,
+            stages: vec![
+                branch,
+                CascadeStage::new("S1"),
+                CascadeStage::new("S2_TRUE"),
+                CascadeStage::new("S3_FALSE"),
+            ],
+        };
+        let ctrls = ControllerConfig::default_three_controllers();
+
+        // Koşul doğru -> Adım #3 (indeks 2)
+        let mut exec = CascadeExecutor::new();
+        exec.reset(&[0.0; MAX_CONTROLLERS]);
+        let mut ch = [0.0f64; 12];
+        ch[1] = 25.0;
+        let r_true = exec.step(&sc, &ctrls, &ch, 0.0, 0.05);
+        assert_eq!(r_true.active_stage_idx, 2);
+
+        // Koşul yanlış -> Adım #4 (indeks 3)
+        let mut exec2 = CascadeExecutor::new();
+        exec2.reset(&[0.0; MAX_CONTROLLERS]);
+        ch[1] = 5.0;
+        let r_false = exec2.step(&sc, &ctrls, &ch, 0.0, 0.05);
+        assert_eq!(r_false.active_stage_idx, 3);
+    }
+
+    #[test]
+    fn cascade_conditional_branch_after_duration_else_retry_and_stop() {
+        let mut s0 = CascadeStage::new_conditional_branch("Basınç Kontrol");
+        s0.conditions = vec![TransitionCondition::SensorCondition {
+            channel_id: 3,
+            op: CompareOp::GreaterOrEqual,
+            target: 100.0,
+            dwell_ms: 0.0,
+        }];
+        s0.else_mode = ElseBranchMode::AfterDuration { check_after_s: 0.5 };
+        s0.on_true = StageJumpTarget::StageIndex(1);
+        s0.on_false = StageJumpTarget::StageIndex(2);
+
+        let sc = CascadeScenario {
+            name: "Branch AfterDuration".into(),
+            description: String::new(),
+            domain_badge: ScenarioDomainMode::PositionForce,
+            axis_config: ScenarioAxisConfig::default(),
+            loop_mode: ScenarioLoopMode::SingleRun,
+            loop_hz: 20.0,
+            stages: vec![s0, CascadeStage::new("OK"), CascadeStage::new("FAIL")],
+        };
+        let ctrls = ControllerConfig::default_three_controllers();
+        let mut exec = CascadeExecutor::new();
+        exec.reset(&[0.0; MAX_CONTROLLERS]);
+        let ch = [0.0f64; 12];
+
+        // 0.5s dolmadan önce hala 0. adımda beklemeli
+        for _ in 0..8 {
+            let r = exec.step(&sc, &ctrls, &ch, 0.0, 0.05);
+            assert_eq!(r.active_stage_idx, 0);
+        }
+        // 0.5s dolunca FAIL (indeks 2) dalına atlamalı
+        let mut jumped_fail = false;
+        for _ in 0..4 {
+            let r = exec.step(&sc, &ctrls, &ch, 0.0, 0.05);
+            if r.active_stage_idx == 2 {
+                jumped_fail = true;
+                break;
+            }
+        }
+        assert!(jumped_fail, "Süre dolunca on_false hedefine atlanmalıydı");
+    }
+
+    #[test]
+    fn cascade_conditional_branch_on_timeout_avoids_trip() {
+        let mut s0 = CascadeStage::new("Timeout Yönlendirme");
+        s0.conditions = vec![TransitionCondition::SensorCondition {
+            channel_id: 1,
+            op: CompareOp::GreaterOrEqual,
+            target: 999.0,
+            dwell_ms: 0.0,
+        }];
+        s0.timeout_s = Some(0.2);
+        s0.else_mode = ElseBranchMode::OnTimeout;
+        s0.on_false = StageJumpTarget::StopTest;
+
+        let sc = CascadeScenario {
+            name: "OnTimeout Stop".into(),
+            description: String::new(),
+            domain_badge: ScenarioDomainMode::ForceTime,
+            axis_config: ScenarioAxisConfig::default(),
+            loop_mode: ScenarioLoopMode::SingleRun,
+            loop_hz: 20.0,
+            stages: vec![s0],
+        };
+        let ctrls = ControllerConfig::default_three_controllers();
+        let mut exec = CascadeExecutor::new();
+        exec.reset(&[0.0; MAX_CONTROLLERS]);
+        let ch = [0.0f64; 12];
+
+        let mut last = exec.step(&sc, &ctrls, &ch, 0.0, 0.05);
+        for _ in 0..6 {
+            last = exec.step(&sc, &ctrls, &ch, 0.0, 0.05);
+            if last.finished {
+                break;
+            }
+        }
+        assert!(last.finished, "OnTimeout StopTest ile temiz bitmeliydi");
+        assert!(!last.stage_timed_out, "Emniyet duruşu tetiklenmemeliydi");
     }
 }

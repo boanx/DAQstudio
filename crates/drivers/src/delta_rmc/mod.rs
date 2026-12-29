@@ -87,17 +87,30 @@ impl HardwareDriver for DeltaRmcDriver {
                                 if let Some(dev) = process_image.device(config.device_index) {
                                     dev.set_running(rtt_us);
                                 }
-                                for (i, cal) in config.channel_mappings.iter().enumerate() {
-                                    if !cal.is_output {
-                                        if let Some(&v) = vals.get(i) {
-                                            let (eng, fault) = cal.apply_raw_to_eng(v as f64);
-                                            process_image.write_input(
-                                                cal.channel_id,
-                                                v as f64,
-                                                eng,
-                                                ts,
-                                                fault,
-                                            );
+                                if config.channel_mappings.is_empty() {
+                                    for (i, &v) in vals.iter().enumerate() {
+                                        let ch = config.channel_offset + i;
+                                        process_image.write_input(
+                                            ch,
+                                            v as f64,
+                                            v as f64,
+                                            ts,
+                                            SensorFault::None,
+                                        );
+                                    }
+                                } else {
+                                    for (i, cal) in config.channel_mappings.iter().enumerate() {
+                                        if !cal.is_output {
+                                            if let Some(&v) = vals.get(i) {
+                                                let (eng, fault) = cal.apply_raw_to_eng(v as f64);
+                                                process_image.write_input(
+                                                    cal.channel_id,
+                                                    v as f64,
+                                                    eng,
+                                                    ts,
+                                                    fault,
+                                                );
+                                            }
                                         }
                                     }
                                 }

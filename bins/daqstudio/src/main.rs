@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use core_engine::{
-    CascadeScenario, ChannelCalibration, CompiledFormula, ControllerConfig, EngineCommand,
-    FormulaVars, LogFrame, ProcessImage, RtLoopRunner, SafetyTripReason, ScenarioLoopMode,
-    SensorFault, TableInterpMode, TableProfile, TableRepeatMode, TelemetryPoint,
+    CascadeExecutor, CascadeScenario, CascadeStage, ChannelCalibration, CompareOp, CompiledFormula,
+    ControllerConfig, DeviceConfig, DriverState, ElseBranchMode, EngineCommand, FormulaVars,
+    LogFrame, MeasurementUnit, ProcessImage, RtLoopRunner, SafetyTripReason, ScenarioLoopMode,
+    SensorFault, StageAction, StageJumpTarget, TableInterpMode, TableProfile, TableRepeatMode,
+    TelemetryPoint, TransitionCondition, TuningCurvePreset, TuningMoveKind, VendorKind,
 };
 use data_logger::{inspect_parquet_file, LoggerConfig, ParquetLoggerHandle};
-use drivers::{CoupledHydraulicPlant, DriverRegistry};
+use drivers::{
+    CoupledHydraulicPlant, DriverRegistry, MockDmcpServer, MockS7Server, MultiConnectionManager,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -87,13 +91,12 @@ fn run_self_test() -> Result<(), String> {
 
     let mut sc = CascadeScenario::preset_cascade_a_then_bc();
     sc.loop_mode = ScenarioLoopMode::FiniteLoops { count: 2 };
-    // Hızlı doğrulama için kısa dwell ve düşük nominal süre
     if let Some(s1) = sc.stages.get_mut(0) {
         s1.timeout_s = Some(15.0);
         s1.nominal_duration_s = 0.8;
     }
     if let Some(s2) = sc.stages.get_mut(1) {
-        s2.conditions = vec![core_engine::TransitionCondition::StageDuration { seconds: 0.3 }];
+        s2.conditions = vec![TransitionCondition::StageDuration { seconds: 0.3 }];
         s2.nominal_duration_s = 0.3;
     }
     if let Some(s3) = sc.stages.get_mut(2) {
@@ -167,9 +170,9 @@ fn run_self_test() -> Result<(), String> {
     let (log_tx2, _log_rx2) = rtrb::RingBuffer::<LogFrame>::new(1024);
     let (tel_tx2, _tel_rx2) = rtrb::RingBuffer::<TelemetryPoint>::new(1024);
     let mut ctrls2 = ControllerConfig::default_three_controllers();
-    ctrls2[0].safety.operating_max = 15.0; // Silindir A 40 mm'ye giderken 15 mm'de kesmeli!
-    let mut cals2 = cals;
-    cals2[0].operating_max = 90.0; // Sensör değil kontrolcü limiti yakalasın
+    ctrls2[0].safety.operating_max = 15.0;
+    let mut cals2 = cals.clone();
+    cals2[0].operating_max = 90.0;
     let mut eng2 = RtLoopRunner::spawn(
         200.0,
         CascadeScenario::preset_cascade_a_then_bc(),
@@ -197,6 +200,201 @@ fn run_self_test() -> Result<(), String> {
     );
     eng2.shutdown();
 
+    // 8) Çoklu Kontrolcü Eşzamanlı Bağlantı (2× Delta RMC DMCP + 1× Siemens S7)
+    let rmc1 = MockDmcpServer::start_tcp();
+    let rmc2 = MockDmcpServer::start_tcp();
+    let s7 = MockS7Server::start();
+    let pi_multi = Arc::new(ProcessImage::new());
+    let mut mgr = MultiConnectionManager::new();
+
+    let mut d0 = DeviceConfig::new_for_vendor(0, VendorKind::DeltaRmc, 0);
+    d0.host = rmc1.addr.ip().to_string();
+    d0.port = rmc1.addr.port();
+    d0.poll_hz = 50.0;
+
+    let mut d1 = DeviceConfig::new_for_vendor(1, VendorKind::DeltaRmc, 4);
+    d1.host = rmc2.addr.ip().to_string();
+    d1.port = rmc2.addr.port();
+    d1.poll_hz = 50.0;
+
+    let mut d2 = DeviceConfig::new_for_vendor(2, VendorKind::SiemensS7, 8);
+    d2.host = s7.addr.ip().to_string();
+    d2.port = s7.addr.port();
+    d2.rack = 0;
+    d2.slot = 1;
+    d2.poll_hz = 50.0;
+
+    let conn_results = mgr.connect_all_enabled(&[d0, d1, d2], Arc::clone(&pi_multi));
+    assert_eq!(conn_results.len(), 3);
+    assert!(conn_results.iter().all(|(_, r)| r.is_ok()));
+
+    let d_multi = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < d_multi {
+        if mgr.device_runtime_status(0, &pi_multi).state == DriverState::Running
+            && mgr.device_runtime_status(1, &pi_multi).state == DriverState::Running
+            && mgr.device_runtime_status(2, &pi_multi).state == DriverState::Running
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(mgr.device_runtime_status(0, &pi_multi).state, DriverState::Running);
+    assert_eq!(mgr.device_runtime_status(1, &pi_multi).state, DriverState::Running);
+    assert_eq!(mgr.device_runtime_status(2, &pi_multi).state, DriverState::Running);
+    assert!((pi_multi.read_input(0).eng - 12.5).abs() < 1e-4);
+    assert!((pi_multi.read_input(4).eng - 12.5).abs() < 1e-4);
+    assert!((pi_multi.read_input(8).eng - 23.75).abs() < 1e-4);
+    mgr.disconnect_all();
+    println!("[OK] 8. Çoklu kontrolcü eşzamanlı bağlantı doğrulandı (2× Delta RMC + 1× Siemens S7, ayrı kanal ofsetleri)");
+
+    // 9) Koşullu Kaskat Dallanma (IF/ELSE) + Metrik ↔ Imperial Birim Dönüşümleri
+    let mut br0 = CascadeStage::new("Karar Adımı");
+    br0.conditions = vec![TransitionCondition::SensorCondition {
+        channel_id: 1,
+        op: CompareOp::GreaterOrEqual,
+        target: 10.0,
+        dwell_ms: 0.0,
+    }];
+    br0.on_true = StageJumpTarget::StageIndex(1);
+    br0.on_false = StageJumpTarget::StageIndex(2);
+    br0.else_mode = ElseBranchMode::ImmediateCheck;
+    let br_sc = CascadeScenario {
+        stages: vec![
+            br0,
+            CascadeStage::new("TRUE Dalı"),
+            CascadeStage::new("FALSE Dalı"),
+        ],
+        ..CascadeScenario::preset_cascade_a_then_bc()
+    };
+    let ctrls_br = ControllerConfig::default_three_controllers();
+    let mut ex_t = CascadeExecutor::new();
+    let mut ch_true = [0.0; 12];
+    ch_true[1] = 15.0;
+    let r_t = ex_t.step(&br_sc, &ctrls_br, &ch_true, 0.01, 0.01);
+    assert_eq!(r_t.active_stage_idx, 1, "TRUE koşulu Adım #2'ye atlamalıydı");
+    let mut ex_f = CascadeExecutor::new();
+    let ch_false = [0.0; 12];
+    let r_f = ex_f.step(&br_sc, &ctrls_br, &ch_false, 0.01, 0.01);
+    assert_eq!(r_f.active_stage_idx, 2, "FALSE koşulu Adım #3'e atlamalıydı");
+
+    assert!((MeasurementUnit::convert_value(25.4, MeasurementUnit::Mm, MeasurementUnit::Inch) - 1.0).abs() < 1e-6);
+    assert!((MeasurementUnit::convert_value(1.0, MeasurementUnit::Lbf, MeasurementUnit::Newton) - 4.448_221_6).abs() < 1e-4);
+    assert!((MeasurementUnit::convert_value(1.0, MeasurementUnit::Bar, MeasurementUnit::Psi) - 14.503_77).abs() < 1e-3);
+    assert!((MeasurementUnit::convert_value(1.0, MeasurementUnit::Gpm, MeasurementUnit::LPerMin) - 3.785_41).abs() < 1e-3);
+    assert!((MeasurementUnit::convert_value(100.0, MeasurementUnit::Celsius, MeasurementUnit::Fahrenheit) - 212.0).abs() < 1e-6);
+    assert!((MeasurementUnit::convert_value(1.0, MeasurementUnit::Ksi, MeasurementUnit::MegaPascal) - 6.894_757).abs() < 1e-3);
+    println!("[OK] 9. Kaskat IF/ELSE dallanma (on_true/on_false) ve Metrik ↔ Imperial birim dönüşümleri doğrulandı");
+
+    // 10) 2 Bağımsız Paralel Senaryo (E-STOP İzolasyonu) + PID Komuta Git & Kayıtlı Eğri
+    let make_short_sc = |name: &str| {
+        let mut s = CascadeScenario::preset_cascade_a_then_bc();
+        s.name = name.into();
+        s.loop_mode = ScenarioLoopMode::SingleRun;
+        for st in &mut s.stages {
+            st.conditions = vec![TransitionCondition::StageDuration { seconds: 0.15 }];
+            st.nominal_duration_s = 0.15;
+            st.actions = vec![(0, StageAction::ConstantTarget(10.0))];
+        }
+        s
+    };
+    let (lt_a, _lr_a) = rtrb::RingBuffer::<LogFrame>::new(2048);
+    let (tt_a, _tr_a) = rtrb::RingBuffer::<TelemetryPoint>::new(2048);
+    let (lt_b, _lr_b) = rtrb::RingBuffer::<LogFrame>::new(2048);
+    let (tt_b, _tr_b) = rtrb::RingBuffer::<TelemetryPoint>::new(2048);
+    let mut sess_a = RtLoopRunner::spawn(
+        200.0,
+        make_short_sc("Paralel A"),
+        ControllerConfig::default_three_controllers(),
+        cals.clone(),
+        Arc::new(ProcessImage::new()),
+        Some(Box::new(CoupledHydraulicPlant::new())),
+        lt_a,
+        tt_a,
+    );
+    let mut sess_b = RtLoopRunner::spawn(
+        200.0,
+        make_short_sc("Paralel B"),
+        ControllerConfig::default_three_controllers(),
+        cals.clone(),
+        Arc::new(ProcessImage::new()),
+        Some(Box::new(CoupledHydraulicPlant::new())),
+        lt_b,
+        tt_b,
+    );
+    sess_a.send(EngineCommand::StartTest);
+    sess_b.send(EngineCommand::StartTest);
+    thread::sleep(Duration::from_millis(80));
+    sess_a.trigger_estop();
+    let dp = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < dp {
+        if sess_b.stats.snapshot().completed_cleanly {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(sess_a.stats.snapshot().estopped);
+    assert!(sess_b.stats.snapshot().completed_cleanly && !sess_b.stats.snapshot().estopped);
+    sess_a.shutdown();
+    sess_b.shutdown();
+
+    // PID Go-To & Kayıtlı Tuning Eğrisi
+    let (lt_t, _lr_t) = rtrb::RingBuffer::<LogFrame>::new(2048);
+    let (tt_t, mut tr_t) = rtrb::RingBuffer::<TelemetryPoint>::new(4096);
+    let mut eng_t = RtLoopRunner::spawn(
+        200.0,
+        CascadeScenario::preset_cascade_a_then_bc(),
+        ControllerConfig::default_three_controllers(),
+        cals,
+        Arc::new(ProcessImage::new()),
+        Some(Box::new(CoupledHydraulicPlant::new())),
+        lt_t,
+        tt_t,
+    );
+    eng_t.send(EngineCommand::StartTuningGoto {
+        controller_id: 0,
+        target: 25.0,
+        move_kind: TuningMoveKind::SCurve {
+            max_vel: 80.0,
+            max_acc: 250.0,
+            max_jerk: 1200.0,
+        },
+    });
+    let mut reached_goto = false;
+    let mut last_pt = TelemetryPoint::default();
+    let dtg = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dtg {
+        while let Ok(pt) = tr_t.pop() {
+            last_pt = pt;
+            if (pt.ctrl_actuals[0] - 25.0).abs() < 2.0 {
+                reached_goto = true;
+            }
+        }
+        if reached_goto {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        reached_goto,
+        "PID Komuta Git (S-Curve) 25 mm hedefine yaklaşmalıydı: actual={:.3}, target={:.3}, out={:.3}, err={:.3}, running={}, estopped={}, trip={:?}",
+        last_pt.ctrl_actuals[0],
+        last_pt.ctrl_targets[0],
+        last_pt.ctrl_outputs[0],
+        last_pt.ctrl_errors[0],
+        last_pt.running,
+        last_pt.estopped,
+        last_pt.last_trip
+    );
+    let presets = TuningCurvePreset::default_presets();
+    eng_t.send(EngineCommand::StartTuningCurve {
+        controller_id: 0,
+        preset: Box::new(presets[0].clone()),
+    });
+    thread::sleep(Duration::from_millis(80));
+    eng_t.send(EngineCommand::StopTuningOverride);
+    eng_t.shutdown();
+    println!("[OK] 10. Paralel bağımsız 2 senaryo (E-STOP izolasyonu) ve PID Komuta Git + Kayıtlı Eğri doğrulandı");
+
     let _ = std::fs::remove_dir_all(&tmp);
     println!("=== TÜM DAQstudio ÖZ-TESTLERİ BAŞARIYLA TAMAMLANDI ===");
     Ok(())
@@ -218,36 +416,7 @@ fn main() -> eframe::Result<()> {
     let driver_reports = registry.probe_all();
     let calibrations = ChannelCalibration::default_channel_set();
     let controllers = ControllerConfig::default_three_controllers();
-    let initial_scenario = CascadeScenario::preset_cascade_a_then_bc();
-
-    let pi = Arc::new(ProcessImage::new());
-    let (log_tx, log_rx) = rtrb::RingBuffer::<LogFrame>::new(262_144);
-    let (tel_tx, tel_rx) = rtrb::RingBuffer::<TelemetryPoint>::new(32_768);
-
-    // Parquet Logger (arka planda beklemede)
-    let _logger = ParquetLoggerHandle::spawn(
-        LoggerConfig {
-            output_dir: logs_dir.join("session_live"),
-            scenario_name: initial_scenario.name.clone(),
-            loop_hz: core_engine::DEFAULT_LOOP_HZ,
-            scenario_json: serde_json::to_string(&initial_scenario).unwrap_or_default(),
-            calibrations: calibrations.clone(),
-            ..Default::default()
-        },
-        log_rx,
-    )
-    .ok();
-
-    let engine = RtLoopRunner::spawn(
-        core_engine::DEFAULT_LOOP_HZ,
-        initial_scenario,
-        controllers.clone(),
-        calibrations.clone(),
-        pi,
-        Some(Box::new(CoupledHydraulicPlant::new())),
-        log_tx,
-        tel_tx,
-    );
+    let shared_hw_image = Arc::new(ProcessImage::new());
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -266,8 +435,7 @@ fn main() -> eframe::Result<()> {
                 config_dir,
                 scenarios_dir,
                 logs_dir,
-                engine,
-                tel_rx,
+                shared_hw_image,
                 controllers,
                 calibrations,
                 driver_reports,

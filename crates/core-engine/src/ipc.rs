@@ -300,6 +300,16 @@ pub enum EngineCommand {
         target: f64,
     },
     ClearTuningStep,
+    StartTuningGoto {
+        controller_id: usize,
+        target: f64,
+        move_kind: crate::control::TuningMoveKind,
+    },
+    StartTuningCurve {
+        controller_id: usize,
+        preset: Box<crate::control::TuningCurvePreset>,
+    },
+    StopTuningOverride,
     SetLoggingEnabled(bool),
     Shutdown,
 }

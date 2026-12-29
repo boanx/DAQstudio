@@ -6,6 +6,7 @@ pub use formula::{CompiledFormula, FormulaVars, IndepVar};
 pub use table::{TableInterpMode, TableProfile, TableRepeatMode};
 pub use waveforms::{eval_scurve_7seg, ProfilePoint, WaveformKind};
 
+use crate::quantities::{MeasurementUnit, PhysicalQuantity, UnitSystem};
 use serde::{Deserialize, Serialize};
 
 /// İki eksenli kontrol senaryosunun çalışma alanı (eksen ilişkisi).
@@ -32,6 +33,72 @@ impl ScenarioDomainMode {
             ScenarioDomainMode::PositionTime => "Konum - Zaman",
             ScenarioDomainMode::ForceTime => "Kuvvet - Zaman",
             ScenarioDomainMode::PositionForce => "Konum - Kuvvet",
+        }
+    }
+}
+
+/// Eksen modunda X/Y büyüklük, Metrik/Imperial birim ve kanal eşleştirme ayarları.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScenarioAxisConfig {
+    pub unit_system: UnitSystem,
+    pub x_quantity: PhysicalQuantity,
+    pub x_unit: MeasurementUnit,
+    /// `None` = Zaman (t), `Some(ch)` = canlı sensör/kanal değeri
+    pub x_channel: Option<usize>,
+    pub y_quantity: PhysicalQuantity,
+    pub y_unit: MeasurementUnit,
+    pub y_channel: usize,
+}
+
+impl Default for ScenarioAxisConfig {
+    fn default() -> Self {
+        Self::from_domain_mode(ScenarioDomainMode::PositionTime, UnitSystem::Metric)
+    }
+}
+
+impl ScenarioAxisConfig {
+    pub fn from_domain_mode(mode: ScenarioDomainMode, sys: UnitSystem) -> Self {
+        match mode {
+            ScenarioDomainMode::PositionTime => Self {
+                unit_system: sys,
+                x_quantity: PhysicalQuantity::Time,
+                x_unit: PhysicalQuantity::Time.default_unit_for(sys),
+                x_channel: None,
+                y_quantity: PhysicalQuantity::Position,
+                y_unit: PhysicalQuantity::Position.default_unit_for(sys),
+                y_channel: 0,
+            },
+            ScenarioDomainMode::ForceTime => Self {
+                unit_system: sys,
+                x_quantity: PhysicalQuantity::Time,
+                x_unit: PhysicalQuantity::Time.default_unit_for(sys),
+                x_channel: None,
+                y_quantity: PhysicalQuantity::Force,
+                y_unit: PhysicalQuantity::Force.default_unit_for(sys),
+                y_channel: 1,
+            },
+            ScenarioDomainMode::PositionForce => Self {
+                unit_system: sys,
+                x_quantity: PhysicalQuantity::Position,
+                x_unit: PhysicalQuantity::Position.default_unit_for(sys),
+                x_channel: Some(0),
+                y_quantity: PhysicalQuantity::Force,
+                y_unit: PhysicalQuantity::Force.default_unit_for(sys),
+                y_channel: 1,
+            },
+        }
+    }
+
+    /// Birim sistemini değiştirir ve mevcut X/Y birimlerini seçili sistemin varsayılanına günceller.
+    pub fn switch_unit_system(&mut self, sys: UnitSystem) {
+        self.unit_system = sys;
+        if sys != UnitSystem::All {
+            if !self.x_unit.matches_system(sys) {
+                self.x_unit = self.x_quantity.default_unit_for(sys);
+            }
+            if !self.y_unit.matches_system(sys) {
+                self.y_unit = self.y_quantity.default_unit_for(sys);
+            }
         }
     }
 }

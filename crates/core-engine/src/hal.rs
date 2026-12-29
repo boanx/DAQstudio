@@ -101,6 +101,9 @@ pub struct DeviceConfig {
     pub ni_device_name: String,
     pub use_udp: bool,
     pub enabled: bool,
+    /// Paylaşımlı 64-kanallı ProcessImage üzerinde bu cihazın başlangıç kanal ofseti.
+    #[serde(default)]
+    pub channel_offset: usize,
     pub channel_mappings: Vec<ChannelCalibration>,
 }
 
@@ -119,6 +122,7 @@ impl DeviceConfig {
             ni_device_name: "cDAQ1Mod1".into(),
             use_udp: false,
             enabled: true,
+            channel_offset: 0,
             channel_mappings: ChannelCalibration::default_channel_set(),
         }
     }
@@ -137,6 +141,7 @@ impl DeviceConfig {
             ni_device_name: String::new(),
             use_udp: false,
             enabled: false,
+            channel_offset: 12,
             channel_mappings: Vec::new(),
         }
     }
@@ -155,6 +160,7 @@ impl DeviceConfig {
             ni_device_name: String::new(),
             use_udp: false,
             enabled: false,
+            channel_offset: 20,
             channel_mappings: Vec::new(),
         }
     }
@@ -173,6 +179,7 @@ impl DeviceConfig {
             ni_device_name: String::new(),
             use_udp: false,
             enabled: false,
+            channel_offset: 28,
             channel_mappings: Vec::new(),
         }
     }
@@ -191,8 +198,30 @@ impl DeviceConfig {
             ni_device_name: "cDAQ1Mod1".into(),
             use_udp: false,
             enabled: true,
+            channel_offset: 36,
             channel_mappings: Vec::new(),
         }
+    }
+
+    pub fn new_for_vendor(device_index: usize, vendor: VendorKind, channel_offset: usize) -> Self {
+        let mut cfg = match vendor {
+            VendorKind::Mock => Self::default_mock(),
+            VendorKind::DeltaRmc => Self::default_delta_rmc(),
+            VendorKind::SiemensS7 => Self::default_siemens_s7(),
+            VendorKind::BeckhoffAds => Self::default_beckhoff_ads(),
+            VendorKind::NiDaqMx => Self::default_ni_daqmx(),
+        };
+        cfg.device_index = device_index;
+        cfg.channel_offset = channel_offset;
+        cfg.enabled = true;
+        cfg.name = format!("{} #{}", match vendor {
+            VendorKind::Mock => "Simülatör",
+            VendorKind::DeltaRmc => "Delta RMC",
+            VendorKind::SiemensS7 => "Siemens S7",
+            VendorKind::BeckhoffAds => "Beckhoff ADS",
+            VendorKind::NiDaqMx => "NI-DAQmx",
+        }, device_index + 1);
+        cfg
     }
 }
 

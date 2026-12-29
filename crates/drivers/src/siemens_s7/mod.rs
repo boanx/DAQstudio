@@ -81,24 +81,44 @@ impl HardwareDriver for SiemensS7Driver {
                                 if let Some(dev) = process_image.device(config.device_index) {
                                     dev.set_running(rtt_us);
                                 }
-                                for (i, cal) in config.channel_mappings.iter().enumerate() {
-                                    if !cal.is_output {
+                                if config.channel_mappings.is_empty() {
+                                    let count = bytes.len() / 4;
+                                    for i in 0..count {
                                         let off = i * 4;
-                                        if off + 4 <= bytes.len() {
-                                            let v = f32::from_be_bytes([
-                                                bytes[off],
-                                                bytes[off + 1],
-                                                bytes[off + 2],
-                                                bytes[off + 3],
-                                            ]) as f64;
-                                            let (eng, fault) = cal.apply_raw_to_eng(v);
-                                            process_image.write_input(
-                                                cal.channel_id,
-                                                v,
-                                                eng,
-                                                ts,
-                                                fault,
-                                            );
+                                        let v = f32::from_be_bytes([
+                                            bytes[off],
+                                            bytes[off + 1],
+                                            bytes[off + 2],
+                                            bytes[off + 3],
+                                        ]) as f64;
+                                        process_image.write_input(
+                                            config.channel_offset + i,
+                                            v,
+                                            v,
+                                            ts,
+                                            SensorFault::None,
+                                        );
+                                    }
+                                } else {
+                                    for (i, cal) in config.channel_mappings.iter().enumerate() {
+                                        if !cal.is_output {
+                                            let off = i * 4;
+                                            if off + 4 <= bytes.len() {
+                                                let v = f32::from_be_bytes([
+                                                    bytes[off],
+                                                    bytes[off + 1],
+                                                    bytes[off + 2],
+                                                    bytes[off + 3],
+                                                ]) as f64;
+                                                let (eng, fault) = cal.apply_raw_to_eng(v);
+                                                process_image.write_input(
+                                                    cal.channel_id,
+                                                    v,
+                                                    eng,
+                                                    ts,
+                                                    fault,
+                                                );
+                                            }
                                         }
                                     }
                                 }

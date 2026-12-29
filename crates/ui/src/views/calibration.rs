@@ -1,8 +1,8 @@
 use crate::decimation::TelemetryHistory;
 use crate::theme::*;
 use core_engine::{
-    fit_least_squares, CalibrationMethod, ChannelCalibration, ControllerConfig, ElectricalPreset,
-    EngineCommand, PhysicalQuantity, RtEngineHandle,
+    fit_least_squares, CalibrationMethod, ChannelCalibration, ControllerConfig, DeviceConfig,
+    ElectricalPreset, EngineCommand, MeasurementUnit, PhysicalQuantity, RtEngineHandle, UnitSystem,
 };
 use egui::{RichText, ScrollArea, Ui};
 use egui_plot::{HLine, Legend, Line, Plot, PlotPoints, Points};
@@ -22,6 +22,7 @@ pub struct CalibrationViewState {
     pub last_fit_msg: String,
     pub new_pt_raw: f64,
     pub new_pt_phys: f64,
+    pub convert_target_unit: Option<MeasurementUnit>,
 }
 
 impl Default for CalibrationViewState {
@@ -33,10 +34,12 @@ impl Default for CalibrationViewState {
             last_fit_msg: String::new(),
             new_pt_raw: 0.0,
             new_pt_phys: 0.0,
+            convert_target_unit: None,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_calibration_view(
     ui: &mut Ui,
     state: &mut CalibrationViewState,
@@ -44,10 +47,12 @@ pub fn show_calibration_view(
     history: &TelemetryHistory,
     calibrations: &mut Vec<ChannelCalibration>,
     controllers: &mut Vec<ControllerConfig>,
+    devices: &[DeviceConfig],
+    unit_system: &mut UnitSystem,
     config_dir: &Path,
     status_msg: &mut String,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.selectable_value(
             &mut state.sub_tab,
             CalibSubTab::Sensors,
@@ -56,8 +61,13 @@ pub fn show_calibration_view(
         ui.selectable_value(
             &mut state.sub_tab,
             CalibSubTab::Controllers,
-            "Kontrolcü Emniyet Limitleri (A, B, C...)",
+            "Kontrolcü Emniyet Limitleri & Cihaz Eşleme",
         );
+        ui.separator();
+        ui.label("Birim Sistemi:");
+        for &sys in UnitSystem::ALL {
+            ui.selectable_value(unit_system, sys, sys.display_name());
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("💾 Kaydet & Uygula").clicked() {
                 for c in calibrations.iter_mut() {
@@ -74,8 +84,12 @@ pub fn show_calibration_view(
     ui.separator();
 
     match state.sub_tab {
-        CalibSubTab::Sensors => show_sensors_tab(ui, state, history, calibrations),
-        CalibSubTab::Controllers => show_controllers_safety_tab(ui, controllers),
+        CalibSubTab::Sensors => {
+            show_sensors_tab(ui, state, history, calibrations, *unit_system, status_msg);
+        }
+        CalibSubTab::Controllers => {
+            show_controllers_safety_tab(ui, controllers, devices);
+        }
     }
 }
 
@@ -84,6 +98,8 @@ fn show_sensors_tab(
     state: &mut CalibrationViewState,
     history: &TelemetryHistory,
     calibrations: &mut [ChannelCalibration],
+    unit_system: UnitSystem,
+    status_msg: &mut String,
 ) {
     ui.columns(3, |cols| {
         // Sol: Kanal listesi
@@ -100,6 +116,7 @@ fn show_sensors_tab(
                 );
                 if ui.selectable_label(sel, lbl).clicked() {
                     state.selected_channel = i;
+                    state.convert_target_unit = None;
                 }
             }
         });
@@ -123,7 +140,14 @@ fn show_sensors_tab(
         // Orta: Büyüklük, Birim, Elektriksel Aralık, Yöntem ve Emniyet Limiti
         ScrollArea::vertical().id_salt("cal_editor").show(&mut cols[1], |ui| {
             card_frame().show(ui, |ui| {
-                ui.label(RichText::new("Büyüklük ve Birim").strong().color(ACCENT_CYAN));
+                ui.label(
+                    RichText::new(format!(
+                        "Büyüklük ve Birim ({} — 22 Büyüklük)",
+                        unit_system.short_name()
+                    ))
+                    .strong()
+                    .color(ACCENT_CYAN),
+                );
                 ui.text_edit_singleline(&mut cal.name);
 
                 ui.horizontal(|ui| {
@@ -132,25 +156,105 @@ fn show_sensors_tab(
                         .selected_text(cal.quantity.display_name())
                         .show_ui(ui, |ui| {
                             for &q in PhysicalQuantity::ALL {
-                                if ui.selectable_label(cal.quantity == q, q.display_name()).clicked() {
+                                if ui
+                                    .selectable_label(cal.quantity == q, q.display_name())
+                                    .clicked()
+                                {
                                     cal.quantity = q;
-                                    cal.unit = q.default_unit();
+                                    cal.unit = q.default_unit_for(unit_system);
+                                    state.convert_target_unit = Some(cal.unit);
                                 }
                             }
                         });
                 });
 
-                ui.horizontal(|ui| {
+                let filtered_units = cal.quantity.units_for_system(unit_system);
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Mühendislik Birimi:");
                     egui::ComboBox::from_id_salt("cal_unit")
-                        .selected_text(cal.unit.symbol())
+                        .selected_text(format!(
+                            "{} ({})",
+                            cal.unit.symbol(),
+                            cal.unit.system().short_name()
+                        ))
                         .show_ui(ui, |ui| {
-                            for &u in cal.quantity.supported_units() {
-                                if ui.selectable_label(cal.unit == u, u.symbol()).clicked() {
+                            for &u in &filtered_units {
+                                if ui
+                                    .selectable_label(
+                                        cal.unit == u,
+                                        format!("{} ({})", u.symbol(), u.system().short_name()),
+                                    )
+                                    .clicked()
+                                {
                                     cal.unit = u;
                                 }
                             }
                         });
+                });
+
+                // Tek tıkla Birim Dönüştür (Metrik <-> Imperial dahil)
+                let all_units = cal.quantity.supported_units();
+                let target_u = state
+                    .convert_target_unit
+                    .filter(|u| all_units.contains(u))
+                    .unwrap_or_else(|| {
+                        if cal.unit.system() == UnitSystem::Imperial {
+                            cal.quantity.default_unit_for(UnitSystem::Metric)
+                        } else {
+                            cal.quantity.default_unit_for(UnitSystem::Imperial)
+                        }
+                    });
+                state.convert_target_unit = Some(target_u);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Dönüştür →").small().color(TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("cal_conv_target")
+                        .selected_text(target_u.symbol())
+                        .width(90.0)
+                        .show_ui(ui, |ui| {
+                            for &u in all_units {
+                                ui.selectable_value(
+                                    &mut state.convert_target_unit,
+                                    Some(u),
+                                    format!("{} ({})", u.symbol(), u.system().short_name()),
+                                );
+                            }
+                        });
+                    if ui.small_button("🔄 Birim Dönüştür").clicked() {
+                        if let Some(to) = state.convert_target_unit {
+                            let from = cal.unit;
+                            if from != to {
+                                cal.operating_min =
+                                    MeasurementUnit::convert_value(cal.operating_min, from, to);
+                                cal.operating_max =
+                                    MeasurementUnit::convert_value(cal.operating_max, from, to);
+                                match &mut cal.method {
+                                    CalibrationMethod::TwoPointLinear {
+                                        phys_1, phys_2, ..
+                                    } => {
+                                        *phys_1 =
+                                            MeasurementUnit::convert_value(*phys_1, from, to);
+                                        *phys_2 =
+                                            MeasurementUnit::convert_value(*phys_2, from, to);
+                                    }
+                                    CalibrationMethod::MultiPointTable { points, .. } => {
+                                        for (_, p) in points.iter_mut() {
+                                            *p = MeasurementUnit::convert_value(*p, from, to);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                cal.unit = to;
+                                cal.rebuild_cache();
+                                *status_msg = format!(
+                                    "{} birimi {} → {} olarak dönüştürüldü.",
+                                    cal.name,
+                                    from.symbol(),
+                                    to.symbol()
+                                );
+                            }
+                        }
+                    }
                 });
 
                 ui.horizontal(|ui| {
@@ -224,7 +328,9 @@ fn show_sensors_tab(
                             use_cubic_pchip: true,
                         };
                     }
-                    let rtd_d = std::mem::discriminant(&CalibrationMethod::RtdCallendarVanDusen { r0_ohm: 100.0 });
+                    let rtd_d = std::mem::discriminant(&CalibrationMethod::RtdCallendarVanDusen {
+                        r0_ohm: 100.0,
+                    });
                     if ui.selectable_label(cur_kind == rtd_d, "RTD IEC 60751").clicked() {
                         cal.method = CalibrationMethod::RtdCallendarVanDusen { r0_ohm: 100.0 };
                     }
@@ -240,18 +346,34 @@ fn show_sensors_tab(
                     } => {
                         ui.horizontal(|ui| {
                             ui.label("Nokta 1:");
-                            ui.add(egui::DragValue::new(raw_1).speed(0.05).suffix(cal.electrical.raw_unit_symbol()));
+                            ui.add(
+                                egui::DragValue::new(raw_1)
+                                    .speed(0.05)
+                                    .suffix(cal.electrical.raw_unit_symbol()),
+                            );
                             ui.label("→");
-                            ui.add(egui::DragValue::new(phys_1).speed(0.5).suffix(cal.unit.symbol()));
+                            ui.add(
+                                egui::DragValue::new(phys_1)
+                                    .speed(0.5)
+                                    .suffix(cal.unit.symbol()),
+                            );
                             if ui.button("Yakala").clicked() {
                                 *raw_1 = live_raw;
                             }
                         });
                         ui.horizontal(|ui| {
                             ui.label("Nokta 2:");
-                            ui.add(egui::DragValue::new(raw_2).speed(0.05).suffix(cal.electrical.raw_unit_symbol()));
+                            ui.add(
+                                egui::DragValue::new(raw_2)
+                                    .speed(0.05)
+                                    .suffix(cal.electrical.raw_unit_symbol()),
+                            );
                             ui.label("→");
-                            ui.add(egui::DragValue::new(phys_2).speed(0.5).suffix(cal.unit.symbol()));
+                            ui.add(
+                                egui::DragValue::new(phys_2)
+                                    .speed(0.5)
+                                    .suffix(cal.unit.symbol()),
+                            );
                             if ui.button("Yakala").clicked() {
                                 *raw_2 = live_raw;
                             }
@@ -265,9 +387,17 @@ fn show_sensors_tab(
                         let mut remove_idx = None;
                         for (idx, (r, p)) in points.iter_mut().enumerate() {
                             ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(r).speed(0.05).suffix(cal.electrical.raw_unit_symbol()));
+                                ui.add(
+                                    egui::DragValue::new(r)
+                                        .speed(0.05)
+                                        .suffix(cal.electrical.raw_unit_symbol()),
+                                );
                                 ui.label("→");
-                                ui.add(egui::DragValue::new(p).speed(0.5).suffix(cal.unit.symbol()));
+                                ui.add(
+                                    egui::DragValue::new(p)
+                                        .speed(0.5)
+                                        .suffix(cal.unit.symbol()),
+                                );
                                 if ui.small_button("✖").clicked() {
                                     remove_idx = Some(idx);
                                 }
@@ -303,7 +433,11 @@ fn show_sensors_tab(
                             }
                         });
                         if !state.last_fit_msg.is_empty() {
-                            ui.label(RichText::new(&state.last_fit_msg).small().color(ACCENT_AMBER));
+                            ui.label(
+                                RichText::new(&state.last_fit_msg)
+                                    .small()
+                                    .color(ACCENT_AMBER),
+                            );
                         }
                     }
                     CalibrationMethod::Polynomial {
@@ -322,7 +456,11 @@ fn show_sensors_tab(
                             ui.label("R₀ (0°C Direnci):");
                             ui.add(egui::DragValue::new(r0_ohm).speed(1.0).suffix(" Ω"));
                         });
-                        ui.label(RichText::new("IEC 60751: PT100 = 100 Ω, PT1000 = 1000 Ω").small().color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new("IEC 60751: PT100 = 100 Ω, PT1000 = 1000 Ω")
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
                     }
                 }
                 if let Some(m) = pending_method {
@@ -338,12 +476,26 @@ fn show_sensors_tab(
                 ui.checkbox(&mut cal.safety_enabled, "Emniyet Zarfı Aktif");
                 ui.horizontal(|ui| {
                     ui.label("Alt Limit:");
-                    ui.add(egui::DragValue::new(&mut cal.operating_min).speed(0.5).suffix(cal.unit.symbol()));
+                    ui.add(
+                        egui::DragValue::new(&mut cal.operating_min)
+                            .speed(0.5)
+                            .suffix(cal.unit.symbol()),
+                    );
                     ui.label("Üst Limit:");
-                    ui.add(egui::DragValue::new(&mut cal.operating_max).speed(0.5).suffix(cal.unit.symbol()));
+                    ui.add(
+                        egui::DragValue::new(&mut cal.operating_max)
+                            .speed(0.5)
+                            .suffix(cal.unit.symbol()),
+                    );
                 });
-                ui.checkbox(&mut cal.auto_stop_on_out_of_range, "Aralık Dışına Çıkınca Sistemi Otomatik Durdur");
-                ui.checkbox(&mut cal.auto_stop_on_wire_break, "Kablo Kopukluğunda (4..20mA / RTD) Otomatik Durdur");
+                ui.checkbox(
+                    &mut cal.auto_stop_on_out_of_range,
+                    "Aralık Dışına Çıkınca Sistemi Otomatik Durdur",
+                );
+                ui.checkbox(
+                    &mut cal.auto_stop_on_wire_break,
+                    "Kablo Kopukluğunda (4..20mA / RTD) Otomatik Durdur",
+                );
             });
         });
 
@@ -359,55 +511,125 @@ fn show_sensors_tab(
         Plot::new("calib_curve_plot")
             .height(cols[2].available_height().max(260.0))
             .legend(Legend::default())
-            .x_axis_label(format!("Elektriksel Sinyal ({})", cal.electrical.raw_unit_symbol()))
+            .x_axis_label(format!(
+                "Elektriksel Sinyal ({})",
+                cal.electrical.raw_unit_symbol()
+            ))
             .y_axis_label(format!("Fiziksel Değer ({})", cal.unit.symbol()))
             .show(&mut cols[2], |plot_ui| {
-                plot_ui.line(Line::new("Kalibrasyon Eğrisi", PlotPoints::new(curve_pts)).color(ACCENT_CYAN).width(2.2));
+                plot_ui.line(
+                    Line::new("Kalibrasyon Eğrisi", PlotPoints::new(curve_pts))
+                        .color(ACCENT_CYAN)
+                        .width(2.2),
+                );
                 if cal.safety_enabled {
-                    plot_ui.hline(HLine::new("Üst Emniyet Limiti", cal.operating_max).color(ACCENT_RED));
-                    plot_ui.hline(HLine::new("Alt Emniyet Limiti", cal.operating_min).color(ACCENT_RED));
+                    plot_ui.hline(
+                        HLine::new("Üst Emniyet Limiti", cal.operating_max).color(ACCENT_RED),
+                    );
+                    plot_ui.hline(
+                        HLine::new("Alt Emniyet Limiti", cal.operating_min).color(ACCENT_RED),
+                    );
                 }
                 plot_ui.points(
-                    Points::new("Canlı Çalışma Noktası", PlotPoints::new(vec![[live_raw, live_eng]]))
-                        .color(ACCENT_EMERALD)
-                        .radius(6.0),
+                    Points::new(
+                        "Canlı Çalışma Noktası",
+                        PlotPoints::new(vec![[live_raw, live_eng]]),
+                    )
+                    .color(ACCENT_EMERALD)
+                    .radius(6.0),
                 );
             });
     });
 }
 
-fn show_controllers_safety_tab(ui: &mut Ui, controllers: &mut [ControllerConfig]) {
+fn show_controllers_safety_tab(
+    ui: &mut Ui,
+    controllers: &mut [ControllerConfig],
+    devices: &[DeviceConfig],
+) {
     ScrollArea::vertical().show(ui, |ui| {
         for c in controllers.iter_mut() {
             card_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut c.enabled, "");
                     ui.label(
-                        RichText::new(format!("Kontrolcü #{}: {} ({})", c.id, c.name, c.unit.symbol()))
-                            .size(16.0)
-                            .strong()
-                            .color(ACCENT_CYAN),
+                        RichText::new(format!(
+                            "Kontrolcü #{}: {} ({})",
+                            c.id,
+                            c.name,
+                            c.unit.symbol()
+                        ))
+                        .size(16.0)
+                        .strong()
+                        .color(ACCENT_CYAN),
                     );
+                    ui.separator();
+                    ui.label("Bağlı Cihaz:");
+                    let cur_dev_label = devices
+                        .iter()
+                        .find(|d| d.device_index == c.device_index)
+                        .map(|d| format!("#{} {}", d.device_index, d.name))
+                        .unwrap_or_else(|| format!("Cihaz #{}", c.device_index));
+                    egui::ComboBox::from_id_salt(("ctrl_dev_assign", c.id))
+                        .selected_text(cur_dev_label)
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for d in devices {
+                                ui.selectable_value(
+                                    &mut c.device_index,
+                                    d.device_index,
+                                    format!("#{} {} (Ch+{})", d.device_index, d.name, d.channel_offset),
+                                );
+                            }
+                        });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.checkbox(&mut c.safety.auto_stop_on_violation, "İhlalde Sistemi Otomatik Durdur");
+                        ui.checkbox(
+                            &mut c.safety.auto_stop_on_violation,
+                            "İhlalde Sistemi Otomatik Durdur",
+                        );
                         ui.checkbox(&mut c.safety.enabled, "Emniyet Aktif");
                     });
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Çalışma Alt:");
-                    ui.add(egui::DragValue::new(&mut c.safety.operating_min).speed(0.5).suffix(c.unit.symbol()));
+                    ui.add(
+                        egui::DragValue::new(&mut c.safety.operating_min)
+                            .speed(0.5)
+                            .suffix(c.unit.symbol()),
+                    );
                     ui.label("Çalışma Üst:");
-                    ui.add(egui::DragValue::new(&mut c.safety.operating_max).speed(0.5).suffix(c.unit.symbol()));
+                    ui.add(
+                        egui::DragValue::new(&mut c.safety.operating_max)
+                            .speed(0.5)
+                            .suffix(c.unit.symbol()),
+                    );
                     ui.separator();
                     ui.label("Azami Takip Hatası:");
-                    ui.add(egui::DragValue::new(&mut c.safety.max_following_error).range(0.1..=1000.0).speed(0.5).suffix(c.unit.symbol()));
+                    ui.add(
+                        egui::DragValue::new(&mut c.safety.max_following_error)
+                            .range(0.1..=1000.0)
+                            .speed(0.5)
+                            .suffix(c.unit.symbol()),
+                    );
                     ui.separator();
                     ui.label("Çıkış Min/Max:");
-                    ui.add(egui::DragValue::new(&mut c.safety.out_min).speed(0.1).suffix(" V"));
-                    ui.add(egui::DragValue::new(&mut c.safety.out_max).speed(0.1).suffix(" V"));
+                    ui.add(
+                        egui::DragValue::new(&mut c.safety.out_min)
+                            .speed(0.1)
+                            .suffix(" V"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut c.safety.out_max)
+                            .speed(0.1)
+                            .suffix(" V"),
+                    );
                     ui.separator();
                     ui.label("Güvenli Duruş Çıkışı:");
-                    ui.add(egui::DragValue::new(&mut c.safety.safe_output).speed(0.1).suffix(" V"));
+                    ui.add(
+                        egui::DragValue::new(&mut c.safety.safe_output)
+                            .speed(0.1)
+                            .suffix(" V"),
+                    );
                 });
             });
             ui.add_space(6.0);
